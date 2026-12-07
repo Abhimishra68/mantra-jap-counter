@@ -4,75 +4,19 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:speech_to_text/speech_recognition_error.dart';
-import 'package:speech_to_text/speech_recognition_result.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../core/mantra_matcher.dart';
 import '../models/mantra.dart';
+import '../services/speech_engine.dart';
+import '../services/speech_engine_factory_stub.dart'
+    if (dart.library.js_interop) '../services/speech_engine_factory_web.dart';
+
+export '../services/speech_engine.dart'
+    show SpeechEngine, SpeechSegmentEvent, DefaultSpeechEngine, normalizeBcp47Locale;
 
 enum MatchFeedback { none, matched, notMatched }
-
-/// Abstraction over speech recognition so tests can simulate low-latency,
-/// high-latency, network failures, and permission denials deterministically.
-abstract class SpeechEngine {
-  bool get isListening;
-
-  Future<bool> initialize({
-    void Function(String status)? onStatus,
-    void Function(SpeechRecognitionError error)? onError,
-  });
-
-  Future<List<LocaleName>> locales();
-
-  Future<LocaleName?> systemLocale();
-
-  Future<void> listen({
-    required void Function(SpeechRecognitionResult result) onResult,
-    required SpeechListenOptions listenOptions,
-  });
-
-  Future<void> stop();
-
-  Future<void> cancel();
-}
-
-class DefaultSpeechEngine implements SpeechEngine {
-  DefaultSpeechEngine([SpeechToText? speech]) : _speech = speech ?? SpeechToText();
-
-  final SpeechToText _speech;
-
-  @override
-  bool get isListening => _speech.isListening;
-
-  @override
-  Future<bool> initialize({
-    void Function(String status)? onStatus,
-    void Function(SpeechRecognitionError error)? onError,
-  }) {
-    return _speech.initialize(onStatus: onStatus, onError: onError);
-  }
-
-  @override
-  Future<List<LocaleName>> locales() => _speech.locales();
-
-  @override
-  Future<LocaleName?> systemLocale() => _speech.systemLocale();
-
-  @override
-  Future<void> listen({
-    required void Function(SpeechRecognitionResult result) onResult,
-    required SpeechListenOptions listenOptions,
-  }) {
-    return _speech.listen(onResult: onResult, listenOptions: listenOptions);
-  }
-
-  @override
-  Future<void> stop() => _speech.stop();
-
-  @override
-  Future<void> cancel() => _speech.cancel();
-}
 
 class JapCounterController extends ChangeNotifier {
   JapCounterController({
@@ -80,33 +24,44 @@ class JapCounterController extends ChangeNotifier {
     required this.onMantraChanged,
     this.onJapDelta,
     this.onMalaCompleted,
+    this.onJapProgress,
     this.autoAdvanceMala = false,
     this.tapAnywhereToCount = true,
-    this.restartDelay = const Duration(milliseconds: 350),
+    this.rapidMode = false,
+    Duration? restartDelay,
     this.maxConsecutiveNetworkErrors = 5,
     SpeechToText? speech,
     SpeechEngine? speechEngine,
   }) : _mantra = mantra,
-       _speech = speechEngine ?? DefaultSpeechEngine(speech),
-       _tracker = MantraCountTracker(
-         MantraMatcher(mantra.text, threshold: mantra.threshold),
-       );
+       _speech = speechEngine ?? createPlatformSpeechEngine(speech),
+       restartDelay =
+           restartDelay ??
+           Duration(milliseconds: kIsWeb ? 60 : 250) {
+    _rebuildMatcher();
+  }
 
   static final List<LocaleName> webFallbackLocales = [
-    LocaleName('en_IN', 'English (India)'),
-    LocaleName('hi_IN', 'Hindi (India)'),
-    LocaleName('en_US', 'English (US)'),
-    LocaleName('sa_IN', 'Sanskrit (India)'),
+    LocaleName('en-IN', 'English (India)'),
+    LocaleName('hi-IN', 'Hindi / Sanskrit (India)'),
+    LocaleName('en-US', 'English (US)'),
+    LocaleName('mr-IN', 'Marathi (India)'),
+    LocaleName('gu-IN', 'Gujarati (India)'),
+    LocaleName('bn-IN', 'Bengali (India)'),
+    LocaleName('pa-IN', 'Punjabi (India)'),
+    LocaleName('ta-IN', 'Tamil (India)'),
+    LocaleName('te-IN', 'Telugu (India)'),
   ];
 
   final ValueChanged<Mantra> onMantraChanged;
   final ValueChanged<int>? onJapDelta;
   final VoidCallback? onMalaCompleted;
+  final void Function(Mantra updated, int delta, bool malaCompleted)?
+  onJapProgress;
   final SpeechEngine _speech;
-  final MantraCountTracker _tracker;
   final Duration restartDelay;
   final int maxConsecutiveNetworkErrors;
 
+  late MantraMatcher _matcher;
   Mantra _mantra;
   bool speechAvailable = false;
   bool _wantListening = false;
@@ -114,7 +69,14 @@ class JapCounterController extends ChangeNotifier {
   Timer? _restartTimer;
   int _consecutiveErrors = 0;
 
+  // Continuous-stream segment tracking (prevents double counting while keeping
+  // the mic open with zero restart gaps during rapid chanting).
+  final Map<int, int> _segmentCounts = {};
+  String _carriedTail = '';
+  DateTime? _lastSegmentAt;
+
   String lastHeard = '';
+  double lastMatchScore = 0.0;
   MatchFeedback feedback = MatchFeedback.none;
   int lastDelta = 1;
   String statusMessage = '';
@@ -123,12 +85,35 @@ class JapCounterController extends ChangeNotifier {
   bool keepAwake = true;
   bool autoAdvanceMala;
   bool tapAnywhereToCount;
+  bool rapidMode;
   bool targetJustReached = false;
   bool malaJustAutoAdvanced = false;
 
   Mantra get mantra => _mantra;
   bool get isListening => _wantListening;
   int get consecutiveErrors => _consecutiveErrors;
+
+  /// Effective phonetic match threshold (slightly more lenient in Rapid Mode
+  /// to absorb fast, slurred pronunciations).
+  double get effectiveThreshold {
+    final base = _mantra.threshold;
+    final adjusted = rapidMode ? max(0.55, base - 0.12) : base;
+    return adjusted.clamp(0.50, 0.95);
+  }
+
+  void _rebuildMatcher() {
+    _matcher = MantraMatcher(
+      _mantra.text,
+      threshold: effectiveThreshold,
+      aliases: _mantra.aliases,
+    );
+  }
+
+  void _resetStreamState() {
+    _segmentCounts.clear();
+    _carriedTail = '';
+    _lastSegmentAt = null;
+  }
 
   Future<void> init() async {
     try {
@@ -155,12 +140,18 @@ class JapCounterController extends ChangeNotifier {
       }
 
       var chosen = _mantra.localeId;
-      if (chosen == null || chosen.isEmpty) {
-        chosen =
-            _findLocale(const ['en_IN', 'en-IN']) ??
-            _findLocale(const ['hi_IN', 'hi-IN']) ??
-            (await _safeSystemLocale())?.localeId ??
-            locales.first.localeId;
+      if (chosen != null && chosen.isNotEmpty) {
+        chosen = _matchAvailableLocale(chosen) ??
+            (_speech.isContinuousStream ? normalizeBcp47Locale(chosen) : chosen);
+      } else {
+        // Automatically prefer Hindi/Sanskrit locale if the mantra uses Devanagari.
+        final preferHindi = MantraMatcher.containsDevanagari(_mantra.text);
+        chosen = preferHindi
+            ? (_findLocale(const ['hi-IN', 'hi_IN']) ??
+                _findLocale(const ['en-IN', 'en_IN']))
+            : (_findLocale(const ['en-IN', 'en_IN']) ??
+                _findLocale(const ['hi-IN', 'hi_IN']));
+        chosen ??= (await _safeSystemLocale())?.localeId ?? locales.first.localeId;
       }
       localeId = chosen;
       statusMessage = '';
@@ -173,6 +164,16 @@ class JapCounterController extends ChangeNotifier {
     if (!_disposed) {
       notifyListeners();
     }
+  }
+
+  String? _matchAvailableLocale(String requested) {
+    final normalized = normalizeBcp47Locale(requested).toLowerCase();
+    for (final loc in locales) {
+      if (normalizeBcp47Locale(loc.localeId).toLowerCase() == normalized) {
+        return loc.localeId;
+      }
+    }
+    return null;
   }
 
   String? _findLocale(List<String> candidates) {
@@ -211,19 +212,14 @@ class JapCounterController extends ChangeNotifier {
   Future<void> _startSession() async {
     if (_disposed || !_wantListening || _speech.isListening) return;
 
-    _tracker.resetSession();
+    _resetStreamState();
 
     try {
       await _speech.listen(
-        onResult: _onResult,
-        listenOptions: SpeechListenOptions(
-          localeId: localeId,
-          listenFor: const Duration(seconds: 60),
-          pauseFor: const Duration(seconds: 4),
-          partialResults: true,
-          cancelOnError: false,
-          listenMode: ListenMode.dictation,
-        ),
+        onSegment: _onSegment,
+        localeId: _speech.isContinuousStream
+            ? normalizeBcp47Locale(localeId)
+            : localeId,
       );
     } catch (_) {
       if (_wantListening && !_disposed) {
@@ -232,27 +228,56 @@ class JapCounterController extends ChangeNotifier {
     }
   }
 
-  void _onResult(SpeechRecognitionResult result) {
-    if (_disposed) return;
-    // Ignore stale delayed results after user manually stopped listening.
-    if (!_wantListening) return;
+  void _onSegment(SpeechSegmentEvent event) {
+    if (_disposed || !_wantListening) return;
 
     _consecutiveErrors = 0;
     statusMessage = '';
-    lastHeard = result.recognizedWords;
-    final delta = _tracker.onResult(result.recognizedWords);
 
-    if (delta > 0) {
+    final now = DateTime.now();
+    if (_lastSegmentAt != null &&
+        now.difference(_lastSegmentAt!) > const Duration(seconds: 3)) {
+      _carriedTail = '';
+    }
+
+    final rawAlts = event.alternatives
+        .map((a) => a.trim())
+        .where((a) => a.isNotEmpty)
+        .toList(growable: false);
+    if (rawAlts.isEmpty) return;
+
+    // Combine unmatched tail from previous finalized segment so a chant split
+    // across two browser VAD segments still counts seamlessly.
+    final candidates = <String>[
+      ...rawAlts,
+      if (_carriedTail.isNotEmpty)
+        for (final alt in rawAlts) '$_carriedTail $alt',
+    ];
+
+    final analysis = _matcher.analyzeAlternatives(candidates);
+    lastHeard = rawAlts.first;
+    lastMatchScore = analysis.bestScore;
+
+    final prevCount = _segmentCounts[event.segmentIndex] ?? 0;
+    if (analysis.count > prevCount) {
+      final delta = analysis.count - prevCount;
+      _segmentCounts[event.segmentIndex] = analysis.count;
       _increment(delta);
       feedback = MatchFeedback.matched;
-    } else if (result.finalResult &&
-        result.recognizedWords.trim().isNotEmpty &&
-        feedback != MatchFeedback.matched) {
+    } else if (event.isFinal && prevCount == 0) {
       feedback = MatchFeedback.notMatched;
     }
 
-    if (result.finalResult && _wantListening) {
-      unawaited(_safeStopSpeech());
+    if (event.isFinal) {
+      _carriedTail = analysis.unmatchedTail;
+      _lastSegmentAt = now;
+
+      // On non-continuous (mobile/native) engines, stop and start a clean
+      // session. On continuous Web Speech API, NEVER stop the mic — keep
+      // streaming the next segment with zero latency!
+      if (!event.isContinuousStream && _wantListening) {
+        unawaited(_safeStopSpeech());
+      }
     }
 
     if (!_disposed) {
@@ -295,14 +320,14 @@ class JapCounterController extends ChangeNotifier {
         unawaited(_safeDisableWakelock());
       } else if (_wantListening) {
         final backoffMs = min(
-          5000,
-          restartDelay.inMilliseconds * (1 << (_consecutiveErrors - 1)),
+          4000,
+          max(250, restartDelay.inMilliseconds) * (1 << (_consecutiveErrors - 1)),
         );
         statusMessage = 'Network glitch — reconnecting speech engine…';
         _scheduleRestart(delay: Duration(milliseconds: backoffMs));
       }
     } else if (_wantListening) {
-      // Benign silence timeouts (`no-speech`, `aborted`, etc.) restart smoothly.
+      // Benign silence timeouts (`no-speech`, `aborted`) reconnect fast.
       _scheduleRestart();
     }
 
@@ -339,8 +364,7 @@ class JapCounterController extends ChangeNotifier {
     );
     _safeHapticSelection();
 
-    onJapDelta?.call(added);
-
+    var completedMalaNow = false;
     if (newCount >= _mantra.target) {
       _safeHapticHeavy();
       if (autoAdvanceMala) {
@@ -349,14 +373,22 @@ class JapCounterController extends ChangeNotifier {
           malasCompleted: _mantra.malasCompleted + 1,
         );
         malaJustAutoAdvanced = true;
-        onMalaCompleted?.call();
+        completedMalaNow = true;
       } else {
         targetJustReached = true;
         unawaited(stopListening());
       }
     }
 
-    onMantraChanged(_mantra);
+    if (onJapProgress != null) {
+      onJapProgress!(_mantra, added, completedMalaNow);
+    } else {
+      onMantraChanged(_mantra);
+      onJapDelta?.call(added);
+      if (completedMalaNow) {
+        onMalaCompleted?.call();
+      }
+    }
   }
 
   void manualIncrement() {
@@ -373,8 +405,12 @@ class JapCounterController extends ChangeNotifier {
       lifetimeCount: max(0, _mantra.lifetimeCount - 1),
     );
     targetJustReached = false;
-    onJapDelta?.call(-1);
-    onMantraChanged(_mantra);
+    if (onJapProgress != null) {
+      onJapProgress!(_mantra, -1, false);
+    } else {
+      onMantraChanged(_mantra);
+      onJapDelta?.call(-1);
+    }
     notifyListeners();
   }
 
@@ -382,6 +418,7 @@ class JapCounterController extends ChangeNotifier {
     if (_disposed) return;
     _mantra = _mantra.copyWith(count: 0);
     lastHeard = '';
+    lastMatchScore = 0.0;
     feedback = MatchFeedback.none;
     targetJustReached = false;
     onMantraChanged(_mantra);
@@ -397,8 +434,13 @@ class JapCounterController extends ChangeNotifier {
     targetJustReached = false;
     feedback = MatchFeedback.none;
     lastHeard = '';
-    onMalaCompleted?.call();
-    onMantraChanged(_mantra);
+    lastMatchScore = 0.0;
+    if (onJapProgress != null) {
+      onJapProgress!(_mantra, 0, true);
+    } else {
+      onMantraChanged(_mantra);
+      onMalaCompleted?.call();
+    }
     notifyListeners();
   }
 
@@ -420,13 +462,23 @@ class JapCounterController extends ChangeNotifier {
     notifyListeners();
     if (_wantListening) {
       await _safeStopSpeech();
+      if (_speech.isContinuousStream && _wantListening && !_disposed) {
+        _scheduleRestart();
+      }
     }
   }
 
   void setThreshold(double newThreshold) {
-    _mantra = _mantra.copyWith(threshold: newThreshold);
-    _tracker.matcher = MantraMatcher(_mantra.text, threshold: newThreshold);
+    _mantra = _mantra.copyWith(threshold: newThreshold.clamp(0.50, 0.95));
+    _rebuildMatcher();
     onMantraChanged(_mantra);
+    notifyListeners();
+  }
+
+  void setRapidMode(bool enabled) {
+    if (rapidMode == enabled) return;
+    rapidMode = enabled;
+    _rebuildMatcher();
     notifyListeners();
   }
 
@@ -453,6 +505,7 @@ class JapCounterController extends ChangeNotifier {
   Future<void> stopListening() async {
     _wantListening = false;
     _cancelRestartTimer();
+    _resetStreamState();
     await _safeStopSpeech();
     await _safeDisableWakelock();
     if (!_disposed) {

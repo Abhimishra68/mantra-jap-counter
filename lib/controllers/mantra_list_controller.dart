@@ -65,11 +65,20 @@ class MantraListController extends ChangeNotifier {
   ];
 
   final MantraRepository _repository;
+  final ValueNotifier<ThemeMode> themeModeNotifier = ValueNotifier(
+    ThemeMode.system,
+  );
 
   List<Mantra> _mantras = [];
   JapHistory _history = JapHistory.empty();
   AppSettings _settings = const AppSettings();
   bool _loading = true;
+
+  @override
+  void dispose() {
+    themeModeNotifier.dispose();
+    super.dispose();
+  }
 
   List<Mantra> get mantras => List.unmodifiable(_mantras);
   JapHistory get history => _history;
@@ -96,6 +105,18 @@ class MantraListController extends ChangeNotifier {
     for (final m in _mantras) m.id: m.text,
   };
 
+  List<String> get categories {
+    final set = <String>{};
+    for (final m in _mantras) {
+      final cat = m.category?.trim();
+      if (cat != null && cat.isNotEmpty) {
+        set.add(cat);
+      }
+    }
+    final list = set.toList()..sort();
+    return list;
+  }
+
   Future<void> load() async {
     _loading = true;
     notifyListeners();
@@ -107,24 +128,45 @@ class MantraListController extends ChangeNotifier {
     _mantras = results[0] as List<Mantra>;
     _history = results[1] as JapHistory;
     _settings = results[2] as AppSettings;
+    themeModeNotifier.value = _settings.themeMode;
     _loading = false;
     notifyListeners();
   }
 
-  Future<void> add(String text, int target) async {
+  Future<Mantra?> add(
+    String text,
+    int target, {
+    String? localeId,
+    double? threshold,
+    List<String> aliases = const [],
+    String? category,
+  }) async {
     final cleaned = text.trim();
-    if (cleaned.isEmpty || target < 1) return;
+    if (cleaned.isEmpty || target < 1) return null;
 
     final clampedTarget = min(target, 1000000);
+    final cleanedAliases = List<String>.unmodifiable(
+      aliases.map((a) => a.trim()).where((a) => a.isNotEmpty),
+    );
+    final cleanedCategory = category?.trim();
     final created = Mantra(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
       text: cleaned,
       target: clampedTarget,
+      localeId: (localeId == null || localeId.trim().isEmpty)
+          ? null
+          : localeId.trim(),
+      threshold: (threshold ?? 0.75).clamp(0.50, 0.98),
+      aliases: cleanedAliases,
+      category: (cleanedCategory == null || cleanedCategory.isEmpty)
+          ? null
+          : cleanedCategory,
       createdAt: DateTime.now(),
     );
     _mantras = [..._mantras, created];
     await _repository.saveAll(_mantras);
     notifyListeners();
+    return created;
   }
 
   Future<void> update(Mantra updated) async {
@@ -144,12 +186,27 @@ class MantraListController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> recordJap(
+  /// Atomically updates mantra progress and monthly/daily history with a
+  /// single listener notification so rapid voice or tap chanting stays 60fps.
+  Future<void> recordProgress(
     Mantra updated,
     int delta, {
+    bool malaCompleted = false,
     DateTime? at,
   }) async {
-    await update(updated);
+    final index = _mantras.indexWhere((m) => m.id == updated.id);
+    if (index != -1) {
+      final safeTarget = max(1, min(updated.target, 1000000));
+      final normalized = updated.copyWith(
+        target: safeTarget,
+        count: min(max(0, updated.count), safeTarget),
+      );
+      final next = List<Mantra>.from(_mantras);
+      next[index] = normalized;
+      _mantras = next;
+    }
+
+    var historyChanged = false;
     if (delta != 0) {
       _history = _history.recordJap(
         mantraId: updated.id,
@@ -157,25 +214,37 @@ class MantraListController extends ChangeNotifier {
         delta: delta,
         at: at,
       );
-      await _repository.saveHistory(_history);
-      notifyListeners();
+      historyChanged = true;
     }
+    if (malaCompleted) {
+      _history = _history.recordMala(
+        mantraId: updated.id,
+        mantraText: updated.text,
+        delta: 1,
+        at: at,
+      );
+      historyChanged = true;
+    }
+
+    notifyListeners();
+
+    final writes = <Future<void>>[_repository.saveAll(_mantras)];
+    if (historyChanged) {
+      writes.add(_repository.saveHistory(_history));
+    }
+    await Future.wait(writes);
   }
+
+  Future<void> recordJap(
+    Mantra updated,
+    int delta, {
+    DateTime? at,
+  }) => recordProgress(updated, delta, at: at);
 
   Future<void> recordMalaCompleted(
     Mantra updated, {
     DateTime? at,
-  }) async {
-    await update(updated);
-    _history = _history.recordMala(
-      mantraId: updated.id,
-      mantraText: updated.text,
-      delta: 1,
-      at: at,
-    );
-    await _repository.saveHistory(_history);
-    notifyListeners();
-  }
+  }) => recordProgress(updated, 0, malaCompleted: true, at: at);
 
   Future<void> logManualHistoryEntry({
     required String mantraId,
@@ -236,6 +305,9 @@ class MantraListController extends ChangeNotifier {
 
   Future<void> updateSettings(AppSettings next) async {
     _settings = next;
+    if (themeModeNotifier.value != next.themeMode) {
+      themeModeNotifier.value = next.themeMode;
+    }
     await _repository.saveSettings(next);
     notifyListeners();
   }
@@ -263,6 +335,7 @@ class MantraListController extends ChangeNotifier {
       _mantras = payload.mantras;
       _history = payload.history;
       _settings = payload.settings;
+      themeModeNotifier.value = _settings.themeMode;
       await Future.wait([
         _repository.saveAll(_mantras),
         _repository.saveHistory(_history),

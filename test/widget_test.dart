@@ -95,6 +95,57 @@ void main() {
     },
   );
 
+  testWidgets(
+    'Dynamic Custom Mantra dialog: category, variant alias, live match tester & Add & Chant',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(const MantraJapCounterApp());
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Custom Mantra'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'Mantra'),
+        'Radha Radha',
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Radha Naam'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Spoken variant'),
+        'Radhe Radhe',
+      );
+      await tester.tap(find.text('Add Variant'));
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(InputChip, 'Radhe Radhe'), findsOneWidget);
+
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Test a sample spoken phrase'),
+        'radhe radhe',
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('✓ Matches 1×'), findsOneWidget);
+
+      await tester.tap(find.text('Add & Chant'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Chant & Count'), findsOneWidget);
+      expect(find.text('Radha Radha'), findsOneWidget);
+      expect(find.text('Rapid Mode'), findsOneWidget);
+
+      await tester.tap(find.text('Rapid Mode'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Rapid Mode ('), findsOneWidget);
+    },
+  );
+
   for (final size in const [
     Size(375, 812), // Mobile
     Size(768, 1024), // Tablet

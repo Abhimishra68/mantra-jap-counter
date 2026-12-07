@@ -14,6 +14,7 @@ class CounterScreen extends StatefulWidget {
     required this.onMantraChanged,
     this.onJapDelta,
     this.onMalaCompleted,
+    this.onJapProgress,
     this.autoAdvanceMala = false,
     this.tapAnywhereToCount = true,
     this.onSettingsChanged,
@@ -25,6 +26,8 @@ class CounterScreen extends StatefulWidget {
   final ValueChanged<Mantra> onMantraChanged;
   final ValueChanged<int>? onJapDelta;
   final VoidCallback? onMalaCompleted;
+  final void Function(Mantra updated, int delta, bool malaCompleted)?
+  onJapProgress;
   final bool autoAdvanceMala;
   final bool tapAnywhereToCount;
   final void Function({bool? autoAdvanceMala, bool? tapAnywhereToCount})?
@@ -54,6 +57,7 @@ class _CounterScreenState extends State<CounterScreen>
       onMantraChanged: widget.onMantraChanged,
       onJapDelta: widget.onJapDelta,
       onMalaCompleted: widget.onMalaCompleted,
+      onJapProgress: widget.onJapProgress,
       autoAdvanceMala: widget.autoAdvanceMala,
       tapAnywhereToCount: widget.tapAnywhereToCount,
       speech: widget.speech,
@@ -254,7 +258,7 @@ class _CounterScreenState extends State<CounterScreen>
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      'Tip: Hindi (hi_IN) works well for Sanskrit mantras',
+                      'Tip: Use Hindi (hi-IN) for Devanagari / Sanskrit mantras, or English India (en-IN) for fast English phonetics.',
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
@@ -268,16 +272,18 @@ class _CounterScreenState extends State<CounterScreen>
                           style: Theme.of(context).textTheme.titleSmall,
                         ),
                         Text(
-                          '${(_controller.mantra.threshold * 100).round()}%',
+                          _controller.rapidMode
+                              ? '${(_controller.mantra.threshold * 100).round()}% (Rapid: ${(_controller.effectiveThreshold * 100).round()}%)'
+                              : '${(_controller.mantra.threshold * 100).round()}%',
                           style: Theme.of(context).textTheme.labelLarge,
                         ),
                       ],
                     ),
                     Slider(
-                      value: _controller.mantra.threshold.clamp(0.60, 0.95),
-                      min: 0.60,
+                      value: _controller.mantra.threshold.clamp(0.50, 0.95),
+                      min: 0.50,
                       max: 0.95,
-                      divisions: 7,
+                      divisions: 45,
                       label: '${(_controller.mantra.threshold * 100).round()}%',
                       onChanged: _controller.setThreshold,
                     ),
@@ -285,11 +291,11 @@ class _CounterScreenState extends State<CounterScreen>
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
                         Text(
-                          'Lenient',
+                          '50% Lenient (Fast)',
                           style: Theme.of(context).textTheme.bodySmall,
                         ),
                         Text(
-                          'Strict',
+                          '95% Strict',
                           style: Theme.of(context).textTheme.bodySmall,
                         ),
                       ],
@@ -297,8 +303,19 @@ class _CounterScreenState extends State<CounterScreen>
                     const SizedBox(height: 8),
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
+                      title: const Text('Rapid Naam Jap mode'),
+                      subtitle: const Text(
+                        'Optimizes voice threshold for rapid continuous chanting',
+                      ),
+                      value: _controller.rapidMode,
+                      onChanged: _controller.setRapidMode,
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
                       title: const Text('Tap progress ring to count (+1)'),
-                      subtitle: const Text('Tap the mala ring directly like digital beads'),
+                      subtitle: const Text(
+                        'Tap the mala ring directly like digital beads',
+                      ),
                       value: _controller.tapAnywhereToCount,
                       onChanged: (val) {
                         _controller.setTapAnywhereToCount(val);
@@ -308,7 +325,9 @@ class _CounterScreenState extends State<CounterScreen>
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       title: const Text('Auto-advance to next mala'),
-                      subtitle: const Text('Reset to 0 and keep counting on completion'),
+                      subtitle: const Text(
+                        'Reset to 0 and keep counting on completion',
+                      ),
                       value: _controller.autoAdvanceMala,
                       onChanged: (val) {
                         _controller.setAutoAdvanceMala(val);
@@ -383,6 +402,8 @@ class _CounterScreenState extends State<CounterScreen>
               final mantra = _controller.mantra;
               final listening = _controller.isListening;
               final available = _controller.speechAvailable;
+              final scorePct = (_controller.lastMatchScore * 100).round();
+              final needPct = (_controller.effectiveThreshold * 100).round();
 
               return SafeArea(
                 child: Align(
@@ -397,11 +418,12 @@ class _CounterScreenState extends State<CounterScreen>
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
-                          if (!available || _controller.statusMessage.isNotEmpty) ...[
+                          if (!available ||
+                              _controller.statusMessage.isNotEmpty) ...[
                             Container(
                               width: double.infinity,
                               padding: const EdgeInsets.all(12),
-                              margin: const EdgeInsets.only(bottom: 16),
+                              margin: const EdgeInsets.only(bottom: 14),
                               decoration: BoxDecoration(
                                 color: scheme.errorContainer,
                                 borderRadius: BorderRadius.circular(12),
@@ -439,7 +461,40 @@ class _CounterScreenState extends State<CounterScreen>
                             style: Theme.of(context).textTheme.bodySmall
                                 ?.copyWith(color: scheme.onSurfaceVariant),
                           ),
-                          const SizedBox(height: 20),
+                          const SizedBox(height: 12),
+                          // Quick Voice Mode Controls (Rapid Mode + Speech Lang)
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            alignment: WrapAlignment.center,
+                            children: [
+                              FilterChip(
+                                avatar: Icon(
+                                  Icons.bolt,
+                                  size: 16,
+                                  color: _controller.rapidMode
+                                      ? scheme.onSecondaryContainer
+                                      : scheme.primary,
+                                ),
+                                label: Text(
+                                  _controller.rapidMode
+                                      ? 'Rapid Mode ($needPct%)'
+                                      : 'Rapid Mode',
+                                ),
+                                selected: _controller.rapidMode,
+                                onSelected: _controller.setRapidMode,
+                              ),
+                              if (available && _controller.localeId != null)
+                                ActionChip(
+                                  avatar: const Icon(Icons.translate, size: 16),
+                                  label: Text(
+                                    'Lang: ${_controller.localeId} • $needPct%',
+                                  ),
+                                  onPressed: _openSettingsSheet,
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 18),
                           GestureDetector(
                             onTap: _handleRingTap,
                             child: AnimatedScale(
@@ -467,7 +522,7 @@ class _CounterScreenState extends State<CounterScreen>
                               ),
                             ),
                           ],
-                          const SizedBox(height: 24),
+                          const SizedBox(height: 22),
                           ScaleTransition(
                             scale: _pulseScale,
                             child: SizedBox(
@@ -500,7 +555,7 @@ class _CounterScreenState extends State<CounterScreen>
                             mantra.isComplete
                                 ? 'Target reached!'
                                 : listening
-                                ? 'Listening… chant now'
+                                ? 'Listening continuously… chant at any pace'
                                 : available
                                 ? 'Tap mic to start voice counting'
                                 : 'Manual bead mode active',
@@ -512,7 +567,7 @@ class _CounterScreenState extends State<CounterScreen>
                                       : scheme.onSurfaceVariant,
                                 ),
                           ),
-                          const SizedBox(height: 18),
+                          const SizedBox(height: 16),
                           Container(
                             width: double.infinity,
                             padding: const EdgeInsets.symmetric(
@@ -528,15 +583,34 @@ class _CounterScreenState extends State<CounterScreen>
                                 ),
                               ),
                             ),
-                            child: Text(
-                              _controller.lastHeard.isEmpty
-                                  ? 'Heard: —'
-                                  : 'Heard: ${_controller.lastHeard}',
-                              textAlign: TextAlign.center,
-                              style: Theme.of(context).textTheme.bodyMedium,
+                            child: Column(
+                              children: [
+                                Text(
+                                  _controller.lastHeard.isEmpty
+                                      ? 'Heard: —'
+                                      : 'Heard: ${_controller.lastHeard}',
+                                  textAlign: TextAlign.center,
+                                  style: Theme.of(context).textTheme.bodyMedium,
+                                ),
+                                if (_controller.lastHeard.isNotEmpty) ...[
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    'Phonetic match: $scorePct% (need $needPct%)',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelSmall
+                                        ?.copyWith(
+                                          color: scorePct >= needPct
+                                              ? Colors.green.shade700
+                                              : scheme.onSurfaceVariant,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                  ),
+                                ],
+                              ],
                             ),
                           ),
-                          const SizedBox(height: 12),
+                          const SizedBox(height: 10),
                           SizedBox(
                             height: 36,
                             child: switch (_controller.feedback) {
@@ -544,7 +618,7 @@ class _CounterScreenState extends State<CounterScreen>
                                 backgroundColor: Colors.green.shade100,
                                 side: BorderSide(color: Colors.green.shade300),
                                 label: Text(
-                                  '✓ Matched +${_controller.lastDelta}',
+                                  '✓ Matched +${_controller.lastDelta} ($scorePct%)',
                                   style: TextStyle(
                                     color: Colors.green.shade900,
                                     fontWeight: FontWeight.w700,
@@ -554,7 +628,7 @@ class _CounterScreenState extends State<CounterScreen>
                               MatchFeedback.notMatched => Chip(
                                 backgroundColor: scheme.surfaceContainerHighest,
                                 label: Text(
-                                  '✗ Not the mantra',
+                                  '✗ Not matched ($scorePct% / need $needPct%)',
                                   style: TextStyle(
                                     color: scheme.onSurfaceVariant,
                                     fontWeight: FontWeight.w600,
@@ -564,7 +638,7 @@ class _CounterScreenState extends State<CounterScreen>
                               MatchFeedback.none => const SizedBox.shrink(),
                             },
                           ),
-                          const SizedBox(height: 18),
+                          const SizedBox(height: 16),
                           Wrap(
                             spacing: 12,
                             runSpacing: 10,

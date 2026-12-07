@@ -3,7 +3,7 @@
 **Application:** Mantra Jap Counter (Production Web App + Month-Wise Naam Jap Analytics)  
 **Target Audience:** Mass-user public web deployment (Desktop & Mobile browsers)  
 **Static Analysis:** `flutter analyze` — **0 issues**  
-**Automated Test Suite:** `flutter test` — **29 / 29 tests passed**  
+**Automated Test Suite:** `flutter test` — **36 / 36 tests passed**  
 **Production Web Build:** `flutter build web --release --base-href "/mantra-jap-counter/"` — **Succeeded** (`Wasm dry run succeeded`, 99.3% icon tree-shaking)
 
 ---
@@ -20,7 +20,10 @@
 | 6 | **Medium** | Concurrent Persistence (`MantraRepository`) | Rapid manual taps triggered overlapping `SharedPreferences.setString` writes with no ordering guarantee. | Added serialized `_writeChain` write queue; verified 50 concurrent writes preserve final state (`50`). |
 | 7 | **Medium** | Target Edit Bounds (`MantraListController`, `Mantra.fromJson`) | Lowering a mantra's target below its current count displayed invalid fractions like `108 / 11`. | Clamped `count = min(count, target)` on update and deserialization, and capped target to `[1, 1_000_000]`. |
 | 8 | **Medium** | Analytics Performance (`JapHistory.allMonthlySummaries`) | Initial implementation rescanned all daily entries per month (`O(M * N)`), taking `55ms` for 365 days × 5 mantras. | Refactored to single-pass `O(N)` grouping; 365-day × 5-mantra aggregation + streak benchmark now passes `< 50ms`. |
-| 9 | **Low** | Web Platform Guards (`JapCounterController`) | `WakelockPlus` and `HapticFeedback` calls on Web are unnecessary platform channel invokes; `speech.locales()` often returns empty on Chrome Web Speech API. | Guarded native-only calls with `kIsWeb` and added `webFallbackLocales` (`en_IN`, `hi_IN`, `en_US`, `sa_IN`). |
+| 9 | **Low** | Web Platform Guards (`JapCounterController`) | `WakelockPlus` and `HapticFeedback` calls on Web are unnecessary platform channel invokes; `speech.locales()` often returns empty on Chrome Web Speech API. | Guarded native-only calls with `kIsWeb` and added `webFallbackLocales`. |
+| 10 | **Critical** | Web Speech Latency & Restart Blackout (`speech_to_text_web`) | `speech_to_text_web` forced underscore locales (`en_IN` instead of BCP-47 `en-IN`), ignored `maxAlternatives`, never emitted `isFinal`, and triggered 2-second stop/restart blackouts during continuous chanting. | Built direct `WebSpeechEngine` (`lib/services/speech_engine_factory_web.dart`) using `dart:js_interop` with `continuous = true`, `interimResults = true`, `maxAlternatives = 5`, BCP-47 locales, incremental `resultIndex` streaming, zero mic stops on `isFinal`, and cross-segment unmatched tail bridging. |
+| 11 | **Critical** | Rapid Naam Jap & Vowel-Dropped Matching (`MantraMatcher`) | Plain Levenshtein penalized vowel drops (`om nmh shivy` vs `om namah shivaya`) at full 1.0 cost, and word-only windows returned `0` on merged rapid speech (`ramramramram`, `om namah shivayom namah shivay`). | Replaced with weighted Indic phonetic similarity (`0.30–0.35` vowel cost vs `1.0` consonant cost) + boundary-aware phonetic stream matcher with chained lookahead (`om nmh shivy` -> `90%`, `ramramramram` -> `4`, `program` -> `0`). |
+| 12 | **High** | Rapid-Jap Main-Thread Lag (`main.dart`, `home_screen.dart`, `mantra_list_controller.dart`) | Every count triggered 3 redundant writes and rebuilt root `MaterialApp` via `ListenableBuilder`. | Scoped `MaterialApp` theme rebuilds to `ValueNotifier<ThemeMode>` and added atomic single-notify `recordProgress()`. |
 
 ---
 

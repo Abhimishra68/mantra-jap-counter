@@ -2,21 +2,28 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mantra_jap_counter/controllers/jap_counter_controller.dart';
 import 'package:mantra_jap_counter/models/mantra.dart';
 import 'package:speech_to_text/speech_recognition_error.dart';
-import 'package:speech_to_text/speech_recognition_result.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
 class FakeSpeechEngine implements SpeechEngine {
+  FakeSpeechEngine({this.continuous = false});
+
   bool available = true;
   bool throwOnInit = false;
+  final bool continuous;
   bool _listening = false;
   int listenCalls = 0;
+  int stopCalls = 0;
+  String? lastLocaleId;
 
   void Function(String status)? _onStatus;
   void Function(SpeechRecognitionError error)? _onError;
-  void Function(SpeechRecognitionResult result)? _onResult;
+  void Function(SpeechSegmentEvent event)? _onSegment;
 
   @override
   bool get isListening => _listening;
+
+  @override
+  bool get isContinuousStream => continuous;
 
   @override
   Future<bool> initialize({
@@ -31,20 +38,21 @@ class FakeSpeechEngine implements SpeechEngine {
 
   @override
   Future<List<LocaleName>> locales() async => [
-    LocaleName('en_IN', 'English (India)'),
-    LocaleName('hi_IN', 'Hindi (India)'),
+    LocaleName('en-IN', 'English (India)'),
+    LocaleName('hi-IN', 'Hindi (India)'),
   ];
 
   @override
   Future<LocaleName?> systemLocale() async =>
-      LocaleName('en_IN', 'English (India)');
+      LocaleName('en-IN', 'English (India)');
 
   @override
   Future<void> listen({
-    required void Function(SpeechRecognitionResult result) onResult,
-    required SpeechListenOptions listenOptions,
+    required void Function(SpeechSegmentEvent event) onSegment,
+    String? localeId,
   }) async {
-    _onResult = onResult;
+    _onSegment = onSegment;
+    lastLocaleId = localeId;
     _listening = true;
     listenCalls++;
   }
@@ -52,6 +60,7 @@ class FakeSpeechEngine implements SpeechEngine {
   @override
   Future<void> stop() async {
     _listening = false;
+    stopCalls++;
   }
 
   @override
@@ -59,11 +68,18 @@ class FakeSpeechEngine implements SpeechEngine {
     _listening = false;
   }
 
-  void emitResult(String words, {bool finalResult = false}) {
-    _onResult?.call(
-      SpeechRecognitionResult.init(
-        [SpeechRecognitionWords(words, null, 0.95)],
-        finalResult ? ResultType.finalResult : ResultType.partial,
+  void emitResult(
+    String words, {
+    bool finalResult = false,
+    int segmentIndex = 0,
+    List<String>? extraAlternatives,
+  }) {
+    _onSegment?.call(
+      SpeechSegmentEvent(
+        segmentIndex: segmentIndex,
+        alternatives: [words, ...?extraAlternatives],
+        isFinal: finalResult,
+        isContinuousStream: continuous,
       ),
     );
   }
@@ -81,12 +97,19 @@ class FakeSpeechEngine implements SpeechEngine {
   }
 }
 
-Mantra _testMantra({int target = 108, int count = 0}) {
+Mantra _testMantra({
+  int target = 108,
+  int count = 0,
+  String? localeId,
+  double threshold = 0.75,
+}) {
   return Mantra(
     id: 'm1',
     text: 'Om Namah Shivaya',
     target: target,
     count: count,
+    localeId: localeId,
+    threshold: threshold,
     createdAt: DateTime(2026, 1, 1),
   );
 }
@@ -133,6 +156,81 @@ void main() {
       controller.dispose();
     });
 
+    test(
+      'continuous web stream counts rapid chants with zero mic restarts & bridges split segments',
+      () async {
+        final fake = FakeSpeechEngine(continuous: true);
+        final controller = JapCounterController(
+          mantra: _testMantra(localeId: 'hi_IN'),
+          onMantraChanged: (_) {},
+          restartDelay: const Duration(milliseconds: 5),
+          speechEngine: fake,
+        );
+
+        await controller.init();
+        await controller.startListening();
+
+        // Verifies BCP-47 hyphen normalization on Web Speech API
+        expect(fake.lastLocaleId, 'hi-IN');
+
+        // Segment 0: rapid chant + trailing half-chant ("om namah")
+        fake.emitResult('om nmh shivy', segmentIndex: 0, finalResult: false);
+        expect(controller.mantra.count, 1);
+        expect(controller.lastMatchScore, greaterThanOrEqualTo(0.85));
+
+        fake.emitResult(
+          'om nmh shivy om namah',
+          segmentIndex: 0,
+          finalResult: true,
+        );
+        expect(controller.mantra.count, 1);
+        // Must NOT stop the continuous web stream on finalResult!
+        expect(fake.stopCalls, 0);
+
+        // Segment 1: starts with "shivay" completing segment 0's tail + 1 full chant!
+        fake.emitResult(
+          'shivay om namah shivay',
+          segmentIndex: 1,
+          finalResult: false,
+        );
+        expect(controller.mantra.count, 3);
+
+        // Segment 2: primary hypothesis misheard, secondary alternative matches!
+        fake.emitResult(
+          'home number seven',
+          extraAlternatives: const ['om nmh shivy'],
+          segmentIndex: 2,
+          finalResult: true,
+        );
+        expect(controller.mantra.count, 4);
+        expect(fake.stopCalls, 0);
+        expect(fake.listenCalls, 1);
+
+        controller.dispose();
+      },
+    );
+
+    test('rapidMode lowers effectiveThreshold safely and catches slurred speech', () async {
+      final fake = FakeSpeechEngine(continuous: true);
+      final controller = JapCounterController(
+        mantra: _testMantra(threshold: 0.78),
+        onMantraChanged: (_) {},
+        speechEngine: fake,
+      );
+
+      await controller.init();
+      expect(controller.effectiveThreshold, closeTo(0.78, 0.001));
+
+      controller.setRapidMode(true);
+      expect(controller.effectiveThreshold, closeTo(0.66, 0.001));
+
+      await controller.startListening();
+      fake.emitResult('home number shivaya', segmentIndex: 0, finalResult: true);
+      expect(controller.mantra.count, 1);
+
+      controller.dispose();
+    });
+
     test('high-latency delayed result after stopListening is ignored', () async {
       final fake = FakeSpeechEngine();
       final controller = JapCounterController(
@@ -146,14 +244,12 @@ void main() {
       await controller.startListening();
       await controller.stopListening();
 
-      // Delayed network transcript arrives 50ms after user stopped listening
       await Future<void>.delayed(const Duration(milliseconds: 50));
       fake.emitResult('om namah shivaya', finalResult: true);
 
       expect(controller.mantra.count, 0);
       controller.dispose();
 
-      // Result arriving after dispose must not throw
       expect(
         () => fake.emitResult('om namah shivaya', finalResult: true),
         returnsNormally,
@@ -196,12 +292,8 @@ void main() {
 
       fake.emitError('network');
       expect(controller.isListening, isTrue);
-      await Future<void>.delayed(const Duration(milliseconds: 15));
-
       fake.emitError('network');
       expect(controller.isListening, isTrue);
-      await Future<void>.delayed(const Duration(milliseconds: 25));
-
       fake.emitError('network');
       expect(controller.isListening, isFalse);
       expect(controller.statusMessage.toLowerCase(), contains('network error'));

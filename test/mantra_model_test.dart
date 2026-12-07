@@ -13,6 +13,8 @@ void main() {
       lifetimeCount: 243,
       localeId: 'hi_IN',
       threshold: 0.80,
+      aliases: const ['Om Nama Shivay', 'ॐ नमः शिवाय'],
+      category: 'Shiva',
       createdAt: created,
     );
 
@@ -26,8 +28,23 @@ void main() {
     expect(restored.lifetimeCount, original.lifetimeCount);
     expect(restored.localeId, original.localeId);
     expect(restored.threshold, original.threshold);
+    expect(restored.aliases, original.aliases);
+    expect(restored.category, original.category);
     expect(restored.createdAt, original.createdAt);
     expect(restored.progress, closeTo(0.25, 0.0001));
     expect(restored.isComplete, isFalse);
+  });
+
+  test('Mantra.fromJson handles legacy payloads missing aliases & category', () {
+    final legacy = {
+      'id': 'legacy_1',
+      'text': 'Ram Ram',
+      'target': 108,
+      'createdAt': '2026-01-01T00:00:00.000Z',
+    };
+
+    final restored = Mantra.fromJson(legacy);
+    expect(restored.aliases, isEmpty);
+    expect(restored.category, isNull);
   });
 }

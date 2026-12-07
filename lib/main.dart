@@ -42,13 +42,13 @@ class _MantraJapCounterAppState extends State<MantraJapCounterApp> {
   @override
   Widget build(BuildContext context) {
     const seed = Color(0xFFFF8F00);
-    return ListenableBuilder(
-      listenable: _controller,
-      builder: (context, _) {
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: _controller.themeModeNotifier,
+      builder: (context, themeMode, _) {
         return MaterialApp(
           title: 'Mantra Jap Counter',
           debugShowCheckedModeBanner: false,
-          themeMode: _controller.settings.themeMode,
+          themeMode: themeMode,
           theme: ThemeData(
             useMaterial3: true,
             colorSchemeSeed: seed,
@@ -79,9 +79,21 @@ class _AppShellState extends State<AppShell> {
   int _tabIndex = 0;
 
   Future<void> _showAddMantraDialog() async {
-    final result = await MantraEditorDialog.show(context);
-    if (result != null) {
-      await widget.controller.add(result.text, result.target);
+    final result = await MantraEditorDialog.show(
+      context,
+      existingMantraTexts: widget.controller.mantras.map((m) => m.text).toList(),
+    );
+    if (result == null) return;
+    final created = await widget.controller.add(
+      result.text,
+      result.target,
+      localeId: result.localeId,
+      threshold: result.threshold,
+      aliases: result.aliases,
+      category: result.category,
+    );
+    if (result.startImmediately && created != null && mounted) {
+      HomeScreen.openCounter(context, widget.controller, created);
     }
   }
 

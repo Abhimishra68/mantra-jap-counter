@@ -15,6 +15,40 @@ class HomeScreen extends StatefulWidget {
   final MantraListController? _externalController;
   final bool embedded;
 
+  static void openCounter(
+    BuildContext context,
+    MantraListController controller,
+    Mantra mantra,
+  ) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => CounterScreen(
+          mantra: mantra,
+          autoAdvanceMala: controller.settings.autoAdvanceMala,
+          tapAnywhereToCount: controller.settings.tapAnywhereToCount,
+          onMantraChanged: (updated) {
+            controller.update(updated);
+          },
+          onJapProgress: (updated, delta, malaCompleted) {
+            controller.recordProgress(
+              updated,
+              delta,
+              malaCompleted: malaCompleted,
+            );
+          },
+          onSettingsChanged: ({autoAdvanceMala, tapAnywhereToCount}) {
+            controller.updateSettings(
+              controller.settings.copyWith(
+                autoAdvanceMala: autoAdvanceMala,
+                tapAnywhereToCount: tapAnywhereToCount,
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
@@ -23,6 +57,7 @@ class _HomeScreenState extends State<HomeScreen> {
   late final MantraListController _controller;
   late final bool _ownsController;
   String _searchQuery = '';
+  String? _selectedCategory;
 
   @override
   void initState() {
@@ -43,13 +78,36 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _showMantraDialog({Mantra? existing}) async {
-    final result = await MantraEditorDialog.show(context, existing: existing);
+    final result = await MantraEditorDialog.show(
+      context,
+      existing: existing,
+      existingMantraTexts: _controller.mantras.map((m) => m.text).toList(),
+    );
     if (result == null) return;
     if (existing == null) {
-      await _controller.add(result.text, result.target);
+      final created = await _controller.add(
+        result.text,
+        result.target,
+        localeId: result.localeId,
+        threshold: result.threshold,
+        aliases: result.aliases,
+        category: result.category,
+      );
+      if (result.startImmediately && created != null && mounted) {
+        HomeScreen.openCounter(context, _controller, created);
+      }
     } else {
       await _controller.update(
-        existing.copyWith(text: result.text, target: result.target),
+        existing.copyWith(
+          text: result.text,
+          target: result.target,
+          localeId: result.localeId,
+          clearLocaleId: result.localeId == null,
+          threshold: result.threshold,
+          aliases: result.aliases,
+          category: result.category,
+          clearCategory: result.category == null,
+        ),
       );
     }
   }
@@ -103,6 +161,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 await _controller.add(
                                   preset.text,
                                   preset.target,
+                                  category: preset.category,
                                 );
                                 if (sheetContext.mounted) {
                                   Navigator.of(sheetContext).pop();
@@ -152,43 +211,6 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _openCounter(Mantra mantra) {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => CounterScreen(
-          mantra: mantra,
-          autoAdvanceMala: _controller.settings.autoAdvanceMala,
-          tapAnywhereToCount: _controller.settings.tapAnywhereToCount,
-          onMantraChanged: (updated) {
-            _controller.update(updated);
-          },
-          onJapDelta: (delta) {
-            final latest = _controller.mantras.firstWhere(
-              (m) => m.id == mantra.id,
-              orElse: () => mantra,
-            );
-            _controller.recordJap(latest, delta);
-          },
-          onMalaCompleted: () {
-            final latest = _controller.mantras.firstWhere(
-              (m) => m.id == mantra.id,
-              orElse: () => mantra,
-            );
-            _controller.recordMalaCompleted(latest);
-          },
-          onSettingsChanged: ({autoAdvanceMala, tapAnywhereToCount}) {
-            _controller.updateSettings(
-              _controller.settings.copyWith(
-                autoAdvanceMala: autoAdvanceMala,
-                tapAnywhereToCount: tapAnywhereToCount,
-              ),
-            );
-          },
-        ),
-      ),
-    );
-  }
-
   Widget _buildBody(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
 
@@ -200,12 +222,24 @@ class _HomeScreenState extends State<HomeScreen> {
         }
 
         final allMantras = _controller.mantras;
+        final categories = _controller.categories;
+        if (_selectedCategory != null && !categories.contains(_selectedCategory)) {
+          _selectedCategory = null;
+        }
+
         final query = _searchQuery.trim().toLowerCase();
-        final mantras = query.isEmpty
-            ? allMantras
-            : allMantras
-                  .where((m) => m.text.toLowerCase().contains(query))
-                  .toList();
+        final mantras = allMantras.where((m) {
+          if (_selectedCategory != null && m.category != _selectedCategory) {
+            return false;
+          }
+          if (query.isEmpty) return true;
+          final inText = m.text.toLowerCase().contains(query);
+          final inAliases = m.aliases.any(
+            (a) => a.toLowerCase().contains(query),
+          );
+          final inCat = (m.category ?? '').toLowerCase().contains(query);
+          return inText || inAliases || inCat;
+        }).toList();
 
         final today = _controller.todayCount();
         final monthTotal = _controller.thisMonthCount();
@@ -286,7 +320,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 const SizedBox(height: 10),
 
-                // Toolbar: Search + Preset Library
+                // Toolbar: Search + Custom Mantra + Preset Library
                 Wrap(
                   spacing: 10,
                   runSpacing: 8,
@@ -306,13 +340,47 @@ class _HomeScreenState extends State<HomeScreen> {
                           onChanged: (v) => setState(() => _searchQuery = v),
                         ),
                       ),
-                    OutlinedButton.icon(
-                      onPressed: _showPresetLibrary,
-                      icon: const Icon(Icons.library_books, size: 18),
-                      label: const Text('Preset Library'),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.tonalIcon(
+                          onPressed: () => _showMantraDialog(),
+                          icon: const Icon(Icons.add, size: 18),
+                          label: const Text('Custom Mantra'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: _showPresetLibrary,
+                          icon: const Icon(Icons.library_books, size: 18),
+                          label: const Text('Preset Library'),
+                        ),
+                      ],
                     ),
                   ],
                 ),
+                if (categories.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      ChoiceChip(
+                        label: const Text('All'),
+                        selected: _selectedCategory == null,
+                        onSelected: (_) =>
+                            setState(() => _selectedCategory = null),
+                      ),
+                      for (final cat in categories)
+                        ChoiceChip(
+                          label: Text(cat),
+                          selected: _selectedCategory == cat,
+                          onSelected: (sel) => setState(
+                            () => _selectedCategory = sel ? cat : null,
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
                 const SizedBox(height: 10),
 
                 if (allMantras.isEmpty)
@@ -346,7 +414,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     padding: const EdgeInsets.symmetric(vertical: 32),
                     child: Center(
                       child: Text(
-                        'No mantras match "$_searchQuery"',
+                        'No mantras match the current filter',
                         style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                           color: scheme.onSurfaceVariant,
                         ),
@@ -358,7 +426,11 @@ class _HomeScreenState extends State<HomeScreen> {
                     Card(
                       clipBehavior: Clip.antiAlias,
                       child: InkWell(
-                        onTap: () => _openCounter(mantra),
+                        onTap: () => HomeScreen.openCounter(
+                          context,
+                          _controller,
+                          mantra,
+                        ),
                         child: Padding(
                           padding: const EdgeInsets.fromLTRB(16, 14, 8, 14),
                           child: Column(
@@ -381,6 +453,32 @@ class _HomeScreenState extends State<HomeScreen> {
                                                 fontWeight: FontWeight.w700,
                                               ),
                                         ),
+                                        if (mantra.category != null ||
+                                            mantra.aliases.isNotEmpty) ...[
+                                          const SizedBox(height: 6),
+                                          Wrap(
+                                            spacing: 6,
+                                            runSpacing: 4,
+                                            children: [
+                                              if (mantra.category != null)
+                                                _TagBadge(
+                                                  label: mantra.category!,
+                                                  color: scheme.secondaryContainer,
+                                                  textColor:
+                                                      scheme.onSecondaryContainer,
+                                                ),
+                                              if (mantra.aliases.isNotEmpty)
+                                                _TagBadge(
+                                                  label:
+                                                      '${mantra.aliases.length} variant${mantra.aliases.length == 1 ? '' : 's'}',
+                                                  color: scheme
+                                                      .surfaceContainerHighest,
+                                                  textColor:
+                                                      scheme.onSurfaceVariant,
+                                                ),
+                                            ],
+                                          ),
+                                        ],
                                         const SizedBox(height: 6),
                                         Text(
                                           '${mantra.count} / ${mantra.target}  •  Malas: ${mantra.malasCompleted}  •  Lifetime: ${mantra.lifetimeCount}',
@@ -491,6 +589,36 @@ class _SummaryPill extends StatelessWidget {
             ).textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w700),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _TagBadge extends StatelessWidget {
+  const _TagBadge({
+    required this.label,
+    required this.color,
+    required this.textColor,
+  });
+
+  final String label;
+  final Color color;
+  final Color textColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(
+        color: color,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Text(
+        label,
+        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+          color: textColor,
+          fontWeight: FontWeight.w600,
+        ),
       ),
     );
   }

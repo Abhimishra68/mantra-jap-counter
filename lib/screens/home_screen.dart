@@ -26,6 +26,8 @@ class HomeScreen extends StatefulWidget {
           mantra: mantra,
           autoAdvanceMala: controller.settings.autoAdvanceMala,
           tapAnywhereToCount: controller.settings.tapAnywhereToCount,
+          initialSettings: controller.settings,
+          onAppSettingsChanged: controller.updateSettings,
           onMantraChanged: (updated) {
             controller.update(updated);
           },

@@ -8,13 +8,21 @@ import 'package:speech_to_text/speech_to_text.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../core/mantra_matcher.dart';
+import '../models/app_settings.dart';
 import '../models/mantra.dart';
 import '../services/speech_engine.dart';
 import '../services/speech_engine_factory_stub.dart'
     if (dart.library.js_interop) '../services/speech_engine_factory_web.dart';
 
 export '../services/speech_engine.dart'
-    show SpeechEngine, SpeechSegmentEvent, DefaultSpeechEngine, normalizeBcp47Locale;
+    show
+        SpeechEngine,
+        SpeechEngineConfig,
+        SpeechSegmentEvent,
+        DefaultSpeechEngine,
+        GeminiLiveProtocol,
+        AcousticPulseDetector,
+        normalizeBcp47Locale;
 
 enum MatchFeedback { none, matched, notMatched }
 
@@ -28,6 +36,12 @@ class JapCounterController extends ChangeNotifier {
     this.autoAdvanceMala = false,
     this.tapAnywhereToCount = true,
     this.rapidMode = false,
+    this.voiceEngineMode = VoiceEngineMode.browserSpeech,
+    this.geminiApiKey = '',
+    this.geminiProxyUrl = '',
+    this.geminiModel = AppSettings.defaultGeminiLiveModel,
+    this.acousticSensitivity = 0.55,
+    this.acousticMinGapMs = 300,
     Duration? restartDelay,
     this.maxConsecutiveNetworkErrors = 5,
     SpeechToText? speech,
@@ -35,14 +49,13 @@ class JapCounterController extends ChangeNotifier {
   }) : _mantra = mantra,
        _speech = speechEngine ?? createPlatformSpeechEngine(speech),
        restartDelay =
-           restartDelay ??
-           Duration(milliseconds: kIsWeb ? 60 : 250) {
+           restartDelay ?? Duration(milliseconds: kIsWeb ? 60 : 250) {
     _rebuildMatcher();
   }
 
   static final List<LocaleName> webFallbackLocales = [
+    LocaleName('hi-IN', 'Hindi / Sanskrit (India) — Best for Mantras'),
     LocaleName('en-IN', 'English (India)'),
-    LocaleName('hi-IN', 'Hindi / Sanskrit (India)'),
     LocaleName('en-US', 'English (US)'),
     LocaleName('mr-IN', 'Marathi (India)'),
     LocaleName('gu-IN', 'Gujarati (India)'),
@@ -69,14 +82,16 @@ class JapCounterController extends ChangeNotifier {
   Timer? _restartTimer;
   int _consecutiveErrors = 0;
 
-  // Continuous-stream segment tracking (prevents double counting while keeping
-  // the mic open with zero restart gaps during rapid chanting).
+  // Per-segment / per-turn monotonic tracking
   final Map<int, int> _segmentCounts = {};
+  final Map<int, int> _segmentToolCounts = {};
   String _carriedTail = '';
   DateTime? _lastSegmentAt;
+  DateTime? _lastLevelNotifyAt;
 
   String lastHeard = '';
   double lastMatchScore = 0.0;
+  double audioLevel = 0.0;
   MatchFeedback feedback = MatchFeedback.none;
   int lastDelta = 1;
   String statusMessage = '';
@@ -86,15 +101,23 @@ class JapCounterController extends ChangeNotifier {
   bool autoAdvanceMala;
   bool tapAnywhereToCount;
   bool rapidMode;
+  VoiceEngineMode voiceEngineMode;
+  String geminiApiKey;
+  String geminiProxyUrl;
+  String geminiModel;
+  double acousticSensitivity;
+  int acousticMinGapMs;
   bool targetJustReached = false;
   bool malaJustAutoAdvanced = false;
 
   Mantra get mantra => _mantra;
   bool get isListening => _wantListening;
   int get consecutiveErrors => _consecutiveErrors;
+  bool get hasGeminiCredentials =>
+      geminiApiKey.trim().isNotEmpty || geminiProxyUrl.trim().isNotEmpty;
 
-  /// Effective phonetic match threshold (slightly more lenient in Rapid Mode
-  /// to absorb fast, slurred pronunciations).
+  /// Effective phonetic match threshold (more lenient in Rapid Mode to absorb
+  /// fast, slightly slurred pronunciations).
   double get effectiveThreshold {
     final base = _mantra.threshold;
     final adjusted = rapidMode ? max(0.55, base - 0.12) : base;
@@ -111,8 +134,10 @@ class JapCounterController extends ChangeNotifier {
 
   void _resetStreamState() {
     _segmentCounts.clear();
+    _segmentToolCounts.clear();
     _carriedTail = '';
     _lastSegmentAt = null;
+    audioLevel = 0.0;
   }
 
   Future<void> init() async {
@@ -144,8 +169,10 @@ class JapCounterController extends ChangeNotifier {
         chosen = _matchAvailableLocale(chosen) ??
             (_speech.isContinuousStream ? normalizeBcp47Locale(chosen) : chosen);
       } else {
-        // Automatically prefer Hindi/Sanskrit locale if the mantra uses Devanagari.
-        final preferHindi = MantraMatcher.containsDevanagari(_mantra.text);
+        // Default Indic / Sanskrit mantras (even when typed in Latin like
+        // "Om Namah Shivaya") to Hindi (hi-IN) so Chrome uses Indian/Sanskrit
+        // acoustics rather than forcing English dictionary words.
+        final preferHindi = MantraMatcher.isLikelyIndicMantra(_mantra.text);
         chosen = preferHindi
             ? (_findLocale(const ['hi-IN', 'hi_IN']) ??
                 _findLocale(const ['en-IN', 'en_IN']))
@@ -195,13 +222,31 @@ class JapCounterController extends ChangeNotifier {
     }
   }
 
+  SpeechEngineConfig _buildEngineConfig() {
+    return SpeechEngineConfig(
+      mode: voiceEngineMode,
+      mantraText: _mantra.text,
+      aliases: _mantra.aliases,
+      localeId: _speech.isContinuousStream
+          ? normalizeBcp47Locale(localeId)
+          : localeId,
+      geminiApiKey: geminiApiKey,
+      geminiProxyUrl: geminiProxyUrl,
+      geminiModel: geminiModel,
+      acousticSensitivity: acousticSensitivity,
+      acousticMinGapMs: acousticMinGapMs,
+    );
+  }
+
   Future<void> startListening() async {
     if (_disposed || _mantra.isComplete || !speechAvailable) return;
 
     _wantListening = true;
     _consecutiveErrors = 0;
     feedback = MatchFeedback.none;
-    statusMessage = '';
+    statusMessage = voiceEngineMode == VoiceEngineMode.geminiLive
+        ? 'Connecting to Gemini Live AI…'
+        : '';
     if (keepAwake) {
       unawaited(_safeEnableWakelock());
     }
@@ -213,18 +258,30 @@ class JapCounterController extends ChangeNotifier {
     if (_disposed || !_wantListening || _speech.isListening) return;
 
     _resetStreamState();
+    final cfg = _buildEngineConfig();
 
     try {
       await _speech.listen(
         onSegment: _onSegment,
-        localeId: _speech.isContinuousStream
-            ? normalizeBcp47Locale(localeId)
-            : localeId,
+        localeId: cfg.localeId,
+        config: cfg,
+        onAudioLevel: _onAudioLevel,
       );
     } catch (_) {
       if (_wantListening && !_disposed) {
         _scheduleRestart();
       }
+    }
+  }
+
+  void _onAudioLevel(double level) {
+    if (_disposed || !_wantListening) return;
+    audioLevel = level.clamp(0.0, 1.0);
+    final now = DateTime.now();
+    if (_lastLevelNotifyAt == null ||
+        now.difference(_lastLevelNotifyAt!).inMilliseconds >= 65) {
+      _lastLevelNotifyAt = now;
+      notifyListeners();
     }
   }
 
@@ -234,6 +291,67 @@ class JapCounterController extends ChangeNotifier {
     _consecutiveErrors = 0;
     statusMessage = '';
 
+    // 1. On-Device Zero-Latency Acoustic Pulse Mode
+    if (voiceEngineMode == VoiceEngineMode.acousticPulse) {
+      final pulseCount = event.directCount ?? 0;
+      if (pulseCount > 0) {
+        lastHeard = 'Vocal chant pulse';
+        lastMatchScore = 1.0;
+        _increment(pulseCount);
+        feedback = MatchFeedback.matched;
+        if (!_disposed) notifyListeners();
+      }
+      return;
+    }
+
+    // 2. Gemini Live AI Neural Fusion Mode (inputTranscription + toolCall)
+    if (voiceEngineMode == VoiceEngineMode.geminiLive) {
+      final idx = event.segmentIndex;
+      final prevCredited = _segmentCounts[idx] ?? 0;
+
+      if (event.directCount != null && event.directCount! > 0) {
+        final nextToolTotal = (_segmentToolCounts[idx] ?? 0) + event.directCount!;
+        _segmentToolCounts[idx] = nextToolTotal;
+        if (event.primaryText.isNotEmpty) {
+          lastHeard = event.primaryText;
+        }
+        lastMatchScore = 1.0;
+        if (nextToolTotal > prevCredited) {
+          final delta = nextToolTotal - prevCredited;
+          _segmentCounts[idx] = nextToolTotal;
+          _increment(delta);
+          feedback = MatchFeedback.matched;
+        }
+      } else if (event.alternatives.isNotEmpty) {
+        final rawAlts = event.alternatives
+            .map((a) => a.trim())
+            .where((a) => a.isNotEmpty)
+            .toList(growable: false);
+        if (rawAlts.isNotEmpty) {
+          final analysis = _matcher.analyzeAlternatives(rawAlts);
+          lastHeard = rawAlts.first;
+          lastMatchScore = analysis.bestScore;
+          if (analysis.count > prevCredited) {
+            final delta = analysis.count - prevCredited;
+            _segmentCounts[idx] = analysis.count;
+            _increment(delta);
+            feedback = MatchFeedback.matched;
+          } else if (event.isTurnComplete && prevCredited == 0) {
+            feedback = MatchFeedback.notMatched;
+          }
+        }
+      }
+
+      if (event.isTurnComplete) {
+        _segmentCounts.remove(idx);
+        _segmentToolCounts.remove(idx);
+      }
+
+      if (!_disposed) notifyListeners();
+      return;
+    }
+
+    // 3. Browser / Native Speech Recognition Mode (with cross-segment bridging)
     final now = DateTime.now();
     if (_lastSegmentAt != null &&
         now.difference(_lastSegmentAt!) > const Duration(seconds: 3)) {
@@ -246,8 +364,6 @@ class JapCounterController extends ChangeNotifier {
         .toList(growable: false);
     if (rawAlts.isEmpty) return;
 
-    // Combine unmatched tail from previous finalized segment so a chant split
-    // across two browser VAD segments still counts seamlessly.
     final candidates = <String>[
       ...rawAlts,
       if (_carriedTail.isNotEmpty)
@@ -272,9 +388,6 @@ class JapCounterController extends ChangeNotifier {
       _carriedTail = analysis.unmatchedTail;
       _lastSegmentAt = now;
 
-      // On non-continuous (mobile/native) engines, stop and start a clean
-      // session. On continuous Web Speech API, NEVER stop the mic — keep
-      // streaming the next segment with zero latency!
       if (!event.isContinuousStream && _wantListening) {
         unawaited(_safeStopSpeech());
       }
@@ -287,7 +400,9 @@ class JapCounterController extends ChangeNotifier {
 
   void _onStatus(String status) {
     if (_disposed) return;
-    if ((status == 'done' || status == 'notListening') && _wantListening) {
+    if (status == 'listening') {
+      statusMessage = '';
+    } else if ((status == 'done' || status == 'notListening') && _wantListening) {
       _scheduleRestart();
     }
     notifyListeners();
@@ -297,7 +412,13 @@ class JapCounterController extends ChangeNotifier {
     if (_disposed) return;
 
     final msg = error.errorMsg.toLowerCase();
-    if (msg.contains('permission') ||
+    if (msg.contains('gemini-key-missing') || msg.contains('gemini-auth')) {
+      _wantListening = false;
+      _cancelRestartTimer();
+      statusMessage = error.errorMsg
+          .replaceFirst(RegExp(r'^gemini-[a-z-]+:\s*'), '');
+      unawaited(_safeDisableWakelock());
+    } else if (msg.contains('permission') ||
         msg.contains('not-allowed') ||
         msg.contains('service-not-allowed')) {
       _wantListening = false;
@@ -316,18 +437,23 @@ class JapCounterController extends ChangeNotifier {
         _wantListening = false;
         _cancelRestartTimer();
         statusMessage =
-            'Network error — speech recognition paused. Check internet or count manually.';
+            'Network error — speech recognition paused. Check internet or switch to Rapid Pulse / manual.';
         unawaited(_safeDisableWakelock());
       } else if (_wantListening) {
         final backoffMs = min(
           4000,
-          max(250, restartDelay.inMilliseconds) * (1 << (_consecutiveErrors - 1)),
+          max(250, restartDelay.inMilliseconds) *
+              (1 << (_consecutiveErrors - 1)),
         );
         statusMessage = 'Network glitch — reconnecting speech engine…';
         _scheduleRestart(delay: Duration(milliseconds: backoffMs));
       }
+    } else if (error.permanent) {
+      _wantListening = false;
+      _cancelRestartTimer();
+      statusMessage = error.errorMsg;
+      unawaited(_safeDisableWakelock());
     } else if (_wantListening) {
-      // Benign silence timeouts (`no-speech`, `aborted`) reconnect fast.
       _scheduleRestart();
     }
 
@@ -452,6 +578,54 @@ class JapCounterController extends ChangeNotifier {
     malaJustAutoAdvanced = false;
   }
 
+  Future<void> setVoiceEngineMode(VoiceEngineMode mode) async {
+    if (voiceEngineMode == mode) return;
+    final wasListening = _wantListening;
+    if (wasListening) {
+      await stopListening();
+    }
+    voiceEngineMode = mode;
+    statusMessage = '';
+    feedback = MatchFeedback.none;
+    lastHeard = '';
+    lastMatchScore = 0.0;
+    audioLevel = 0.0;
+    notifyListeners();
+    if (wasListening &&
+        (mode != VoiceEngineMode.geminiLive || hasGeminiCredentials)) {
+      await startListening();
+    }
+  }
+
+  void setGeminiConfig({
+    String? apiKey,
+    String? proxyUrl,
+    String? model,
+  }) {
+    if (apiKey != null) geminiApiKey = apiKey.trim();
+    if (proxyUrl != null) geminiProxyUrl = proxyUrl.trim();
+    if (model != null && model.trim().isNotEmpty) geminiModel = model.trim();
+    statusMessage = '';
+    notifyListeners();
+  }
+
+  Future<void> setAcousticConfig({
+    double? sensitivity,
+    int? minGapMs,
+  }) async {
+    if (sensitivity != null) {
+      acousticSensitivity = sensitivity.clamp(0.10, 1.0);
+    }
+    if (minGapMs != null) {
+      acousticMinGapMs = minGapMs.clamp(140, 1500);
+    }
+    notifyListeners();
+    if (_wantListening && voiceEngineMode == VoiceEngineMode.acousticPulse) {
+      await stopListening();
+      await startListening();
+    }
+  }
+
   Future<void> setLocale(String? newLocaleId) async {
     localeId = newLocaleId;
     _mantra = _mantra.copyWith(
@@ -460,7 +634,7 @@ class JapCounterController extends ChangeNotifier {
     );
     onMantraChanged(_mantra);
     notifyListeners();
-    if (_wantListening) {
+    if (_wantListening && voiceEngineMode == VoiceEngineMode.browserSpeech) {
       await _safeStopSpeech();
       if (_speech.isContinuousStream && _wantListening && !_disposed) {
         _scheduleRestart();

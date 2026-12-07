@@ -150,7 +150,7 @@ class MantraRepository {
       'exportedAt': DateTime.now().toUtc().toIso8601String(),
       'mantras': mantras.map((m) => m.toJson()).toList(),
       'history': history.toJson(),
-      'settings': settings.toJson(),
+      'settings': settings.toJson(includeSecrets: false),
     });
   }
 

@@ -50,9 +50,11 @@ class FakeSpeechEngine implements SpeechEngine {
   Future<void> listen({
     required void Function(SpeechSegmentEvent event) onSegment,
     String? localeId,
+    SpeechEngineConfig? config,
+    void Function(double level)? onAudioLevel,
   }) async {
     _onSegment = onSegment;
-    lastLocaleId = localeId;
+    lastLocaleId = localeId ?? config?.localeId;
     _listening = true;
     listenCalls++;
   }

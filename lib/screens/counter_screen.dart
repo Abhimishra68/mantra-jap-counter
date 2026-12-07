@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
 import '../controllers/jap_counter_controller.dart';
+import '../models/app_settings.dart';
 import '../models/mantra.dart';
 import '../widgets/progress_ring.dart';
 
@@ -17,6 +18,8 @@ class CounterScreen extends StatefulWidget {
     this.onJapProgress,
     this.autoAdvanceMala = false,
     this.tapAnywhereToCount = true,
+    this.initialSettings = const AppSettings(),
+    this.onAppSettingsChanged,
     this.onSettingsChanged,
     this.speech,
     this.speechEngine,
@@ -30,6 +33,8 @@ class CounterScreen extends StatefulWidget {
   onJapProgress;
   final bool autoAdvanceMala;
   final bool tapAnywhereToCount;
+  final AppSettings initialSettings;
+  final ValueChanged<AppSettings>? onAppSettingsChanged;
   final void Function({bool? autoAdvanceMala, bool? tapAnywhereToCount})?
   onSettingsChanged;
   final SpeechToText? speech;
@@ -44,6 +49,7 @@ class _CounterScreenState extends State<CounterScreen>
   late final JapCounterController _controller;
   late final AnimationController _pulseController;
   late final Animation<double> _pulseScale;
+  late AppSettings _settings;
   final FocusNode _keyboardFocusNode = FocusNode();
   bool _completionDialogOpen = false;
   bool _completionHandledForCycle = false;
@@ -52,6 +58,7 @@ class _CounterScreenState extends State<CounterScreen>
   @override
   void initState() {
     super.initState();
+    _settings = widget.initialSettings;
     _controller = JapCounterController(
       mantra: widget.mantra,
       onMantraChanged: widget.onMantraChanged,
@@ -60,6 +67,12 @@ class _CounterScreenState extends State<CounterScreen>
       onJapProgress: widget.onJapProgress,
       autoAdvanceMala: widget.autoAdvanceMala,
       tapAnywhereToCount: widget.tapAnywhereToCount,
+      voiceEngineMode: _settings.voiceEngineMode,
+      geminiApiKey: _settings.geminiApiKey,
+      geminiProxyUrl: _settings.geminiProxyUrl,
+      geminiModel: _settings.geminiModel,
+      acousticSensitivity: _settings.acousticSensitivity,
+      acousticMinGapMs: _settings.acousticMinGapMs,
       speech: widget.speech,
       speechEngine: widget.speechEngine,
     );
@@ -72,6 +85,11 @@ class _CounterScreenState extends State<CounterScreen>
     );
     _controller.addListener(_onControllerChanged);
     _controller.init();
+  }
+
+  void _persistSettings(AppSettings next) {
+    _settings = next;
+    widget.onAppSettingsChanged?.call(next);
   }
 
   void _onControllerChanged() {
@@ -172,6 +190,41 @@ class _CounterScreenState extends State<CounterScreen>
     }
   }
 
+  Future<bool> _showGeminiSetupDialog() async {
+    final result = await showDialog<_GeminiSetupResult>(
+      context: context,
+      builder: (_) => _GeminiSetupDialog(
+        initialApiKey: _controller.geminiApiKey,
+        initialProxyUrl: _controller.geminiProxyUrl,
+        initialModel: _controller.geminiModel,
+      ),
+    );
+    if (result == null) return false;
+    _controller.setGeminiConfig(
+      apiKey: result.apiKey,
+      proxyUrl: result.proxyUrl,
+      model: result.model,
+    );
+    _persistSettings(
+      _settings.copyWith(
+        geminiApiKey: result.apiKey,
+        geminiProxyUrl: result.proxyUrl,
+        geminiModel: result.model,
+      ),
+    );
+    return _controller.hasGeminiCredentials;
+  }
+
+  Future<void> _selectVoiceEngine(VoiceEngineMode mode) async {
+    await _controller.setVoiceEngineMode(mode);
+    _persistSettings(_settings.copyWith(voiceEngineMode: mode));
+    if (mode == VoiceEngineMode.geminiLive &&
+        !_controller.hasGeminiCredentials &&
+        mounted) {
+      await _showGeminiSetupDialog();
+    }
+  }
+
   void _handleRingTap() {
     if (!_controller.tapAnywhereToCount || _controller.mantra.isComplete) {
       return;
@@ -183,13 +236,18 @@ class _CounterScreenState extends State<CounterScreen>
     _controller.manualIncrement();
   }
 
-  void _toggleMic() {
+  Future<void> _toggleMic() async {
     if (!_controller.speechAvailable || _controller.mantra.isComplete) return;
     if (_controller.isListening) {
-      _controller.stopListening();
-    } else {
-      _controller.startListening();
+      await _controller.stopListening();
+      return;
     }
+    if (_controller.voiceEngineMode == VoiceEngineMode.geminiLive &&
+        !_controller.hasGeminiCredentials) {
+      final configured = await _showGeminiSetupDialog();
+      if (!configured || !mounted) return;
+    }
+    await _controller.startListening();
   }
 
   void _openSettingsSheet() {
@@ -215,101 +273,230 @@ class _CounterScreenState extends State<CounterScreen>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Recognition & Counter Settings',
+                      'Voice Engine & Counter Settings',
                       style: Theme.of(context).textTheme.titleLarge?.copyWith(
                         fontWeight: FontWeight.w700,
                       ),
                     ),
-                    const SizedBox(height: 16),
-                    InputDecorator(
-                      decoration: const InputDecoration(
-                        labelText: 'Speech language',
-                        border: OutlineInputBorder(),
-                        contentPadding: EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 4,
-                        ),
-                      ),
-                      child: DropdownButtonHideUnderline(
-                        child: DropdownButton<String>(
-                          isExpanded: true,
-                          value: hasCurrentInList ? currentLocale : null,
-                          hint: Text(
-                            currentLocale ??
-                                (locales.isEmpty
-                                    ? 'System default (speech unavailable)'
-                                    : 'Select language'),
-                          ),
-                          items: locales.map((loc) {
-                            return DropdownMenuItem<String>(
-                              value: loc.localeId,
-                              child: Text('${loc.name} (${loc.localeId})'),
-                            );
-                          }).toList(),
-                          onChanged: locales.isEmpty
-                              ? null
-                              : (val) {
-                                  if (val != null) {
-                                    _controller.setLocale(val);
-                                  }
-                                },
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 14),
                     Text(
-                      'Tip: Use Hindi (hi-IN) for Devanagari / Sanskrit mantras, or English India (en-IN) for fast English phonetics.',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(height: 18),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          'Match strictness',
-                          style: Theme.of(context).textTheme.titleSmall,
-                        ),
-                        Text(
-                          _controller.rapidMode
-                              ? '${(_controller.mantra.threshold * 100).round()}% (Rapid: ${(_controller.effectiveThreshold * 100).round()}%)'
-                              : '${(_controller.mantra.threshold * 100).round()}%',
-                          style: Theme.of(context).textTheme.labelLarge,
-                        ),
-                      ],
-                    ),
-                    Slider(
-                      value: _controller.mantra.threshold.clamp(0.50, 0.95),
-                      min: 0.50,
-                      max: 0.95,
-                      divisions: 45,
-                      label: '${(_controller.mantra.threshold * 100).round()}%',
-                      onChanged: _controller.setThreshold,
-                    ),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          '50% Lenient (Fast)',
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                        Text(
-                          '95% Strict',
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                      ],
+                      'Recognition Engine',
+                      style: Theme.of(context).textTheme.titleSmall,
                     ),
                     const SizedBox(height: 8),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Rapid Naam Jap mode'),
-                      subtitle: const Text(
-                        'Optimizes voice threshold for rapid continuous chanting',
-                      ),
-                      value: _controller.rapidMode,
-                      onChanged: _controller.setRapidMode,
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        ChoiceChip(
+                          label: const Text('Smart Voice (hi-IN)'),
+                          selected:
+                              _controller.voiceEngineMode ==
+                              VoiceEngineMode.browserSpeech,
+                          onSelected: (_) => _selectVoiceEngine(
+                            VoiceEngineMode.browserSpeech,
+                          ),
+                        ),
+                        ChoiceChip(
+                          label: const Text('Gemini Live AI'),
+                          selected:
+                              _controller.voiceEngineMode ==
+                              VoiceEngineMode.geminiLive,
+                          onSelected: (_) =>
+                              _selectVoiceEngine(VoiceEngineMode.geminiLive),
+                        ),
+                        ChoiceChip(
+                          label: const Text('Rapid Pulse (Offline)'),
+                          selected:
+                              _controller.voiceEngineMode ==
+                              VoiceEngineMode.acousticPulse,
+                          onSelected: (_) => _selectVoiceEngine(
+                            VoiceEngineMode.acousticPulse,
+                          ),
+                        ),
+                      ],
                     ),
+                    const SizedBox(height: 14),
+
+                    // Gemini Live AI section
+                    if (_controller.voiceEngineMode ==
+                        VoiceEngineMode.geminiLive) ...[
+                      Card(
+                        child: ListTile(
+                          leading: const Icon(Icons.auto_awesome),
+                          title: const Text('Gemini Live AI Audio'),
+                          subtitle: Text(
+                            _controller.hasGeminiCredentials
+                                ? 'Configured (${_controller.geminiProxyUrl.isNotEmpty ? "Custom Proxy" : "API Key stored locally"})'
+                                : 'Tap Configure to enter a Gemini API key or proxy URL',
+                          ),
+                          trailing: FilledButton.tonal(
+                            onPressed: _showGeminiSetupDialog,
+                            child: const Text('Configure'),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                    ],
+
+                    // Acoustic Pulse sensitivity & gap controls
+                    if (_controller.voiceEngineMode ==
+                        VoiceEngineMode.acousticPulse) ...[
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            'Mic sensitivity',
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                          Text(
+                            '${(_controller.acousticSensitivity * 100).round()}%',
+                            style: Theme.of(context).textTheme.labelLarge,
+                          ),
+                        ],
+                      ),
+                      Slider(
+                        value: _controller.acousticSensitivity,
+                        min: 0.10,
+                        max: 1.0,
+                        divisions: 18,
+                        onChanged: (v) {
+                          _controller.setAcousticConfig(sensitivity: v);
+                          _persistSettings(
+                            _settings.copyWith(acousticSensitivity: v),
+                          );
+                        },
+                      ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            'Min gap between chants',
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                          Text(
+                            '${_controller.acousticMinGapMs} ms',
+                            style: Theme.of(context).textTheme.labelLarge,
+                          ),
+                        ],
+                      ),
+                      Slider(
+                        value: _controller.acousticMinGapMs.toDouble(),
+                        min: 150,
+                        max: 1200,
+                        divisions: 21,
+                        onChanged: (v) {
+                          final ms = v.round();
+                          _controller.setAcousticConfig(minGapMs: ms);
+                          _persistSettings(
+                            _settings.copyWith(acousticMinGapMs: ms),
+                          );
+                        },
+                      ),
+                      const SizedBox(height: 10),
+                    ],
+
+                    // Browser speech language & strictness
+                    if (_controller.voiceEngineMode !=
+                        VoiceEngineMode.acousticPulse) ...[
+                      if (_controller.voiceEngineMode ==
+                          VoiceEngineMode.browserSpeech) ...[
+                        InputDecorator(
+                          decoration: const InputDecoration(
+                            labelText: 'Speech language',
+                            border: OutlineInputBorder(),
+                            contentPadding: EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 4,
+                            ),
+                          ),
+                          child: DropdownButtonHideUnderline(
+                            child: DropdownButton<String>(
+                              isExpanded: true,
+                              value: hasCurrentInList ? currentLocale : null,
+                              hint: Text(
+                                currentLocale ??
+                                    (locales.isEmpty
+                                        ? 'System default'
+                                        : 'Select language'),
+                              ),
+                              items: locales.map((loc) {
+                                return DropdownMenuItem<String>(
+                                  value: loc.localeId,
+                                  child: Text('${loc.name} (${loc.localeId})'),
+                                );
+                              }).toList(),
+                              onChanged: locales.isEmpty
+                                  ? null
+                                  : (val) {
+                                      if (val != null) {
+                                        _controller.setLocale(val);
+                                      }
+                                    },
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          'Recommended: Hindi / Sanskrit (hi-IN) for Om Namah Shivaya, Radha, Ram, Hare Krishna, Gayatri, etc.',
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(
+                                color: Theme.of(
+                                  context,
+                                ).colorScheme.onSurfaceVariant,
+                              ),
+                        ),
+                        const SizedBox(height: 16),
+                      ],
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            'Match strictness',
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                          Text(
+                            _controller.rapidMode
+                                ? '${(_controller.mantra.threshold * 100).round()}% (Rapid: ${(_controller.effectiveThreshold * 100).round()}%)'
+                                : '${(_controller.mantra.threshold * 100).round()}%',
+                            style: Theme.of(context).textTheme.labelLarge,
+                          ),
+                        ],
+                      ),
+                      Slider(
+                        value: _controller.mantra.threshold.clamp(0.50, 0.95),
+                        min: 0.50,
+                        max: 0.95,
+                        divisions: 45,
+                        label:
+                            '${(_controller.mantra.threshold * 100).round()}%',
+                        onChanged: _controller.setThreshold,
+                      ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            '50% Lenient (Fast)',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                          Text(
+                            '95% Strict',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Rapid Naam Jap mode'),
+                        subtitle: const Text(
+                          'Optimizes phonetic threshold for rapid continuous chanting',
+                        ),
+                        value: _controller.rapidMode,
+                        onChanged: _controller.setRapidMode,
+                      ),
+                    ],
+
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       title: const Text('Tap progress ring to count (+1)'),
@@ -320,6 +507,9 @@ class _CounterScreenState extends State<CounterScreen>
                       onChanged: (val) {
                         _controller.setTapAnywhereToCount(val);
                         widget.onSettingsChanged?.call(tapAnywhereToCount: val);
+                        _persistSettings(
+                          _settings.copyWith(tapAnywhereToCount: val),
+                        );
                       },
                     ),
                     SwitchListTile(
@@ -332,6 +522,9 @@ class _CounterScreenState extends State<CounterScreen>
                       onChanged: (val) {
                         _controller.setAutoAdvanceMala(val);
                         widget.onSettingsChanged?.call(autoAdvanceMala: val);
+                        _persistSettings(
+                          _settings.copyWith(autoAdvanceMala: val),
+                        );
                       },
                     ),
                     if (!kIsWeb)
@@ -380,7 +573,9 @@ class _CounterScreenState extends State<CounterScreen>
         const SingleActivator(LogicalKeyboardKey.backspace): () {
           _controller.undo();
         },
-        const SingleActivator(LogicalKeyboardKey.keyM): _toggleMic,
+        const SingleActivator(LogicalKeyboardKey.keyM): () {
+          _toggleMic();
+        },
       },
       child: Focus(
         focusNode: _keyboardFocusNode,
@@ -402,8 +597,20 @@ class _CounterScreenState extends State<CounterScreen>
               final mantra = _controller.mantra;
               final listening = _controller.isListening;
               final available = _controller.speechAvailable;
+              final engine = _controller.voiceEngineMode;
               final scorePct = (_controller.lastMatchScore * 100).round();
               final needPct = (_controller.effectiveThreshold * 100).round();
+
+              final engineHint = switch (engine) {
+                VoiceEngineMode.geminiLive =>
+                  _controller.hasGeminiCredentials
+                      ? 'Gemini Live AI Neural Audio (slow, fast & approximate chants)'
+                      : 'Tap "Connect Gemini Live" to enable neural raw-audio chanting',
+                VoiceEngineMode.acousticPulse =>
+                  'On-device zero-latency vocal pulse counter (counts any chant speed offline)',
+                VoiceEngineMode.browserSpeech =>
+                  'Browser Speech (${_controller.localeId ?? "hi-IN"}) with auto anti-drift refresh',
+              };
 
               return SafeArea(
                 child: Align(
@@ -438,7 +645,7 @@ class _CounterScreenState extends State<CounterScreen>
                                   Expanded(
                                     child: Text(
                                       _controller.statusMessage.isNotEmpty
-                                          ? '${_controller.statusMessage} Tap the ring, +1, or Spacebar to count.'
+                                          ? _controller.statusMessage
                                           : 'Voice recognition works in Chrome/Edge over HTTPS. Tap the ring or +1 to count anytime.',
                                       style: TextStyle(
                                         color: scheme.onErrorContainer,
@@ -455,46 +662,101 @@ class _CounterScreenState extends State<CounterScreen>
                             style: Theme.of(context).textTheme.headlineSmall
                                 ?.copyWith(fontWeight: FontWeight.w700),
                           ),
-                          const SizedBox(height: 6),
+                          const SizedBox(height: 4),
                           Text(
                             'Lifetime: ${mantra.lifetimeCount} japs • ${mantra.malasCompleted} malas',
                             style: Theme.of(context).textTheme.bodySmall
                                 ?.copyWith(color: scheme.onSurfaceVariant),
                           ),
                           const SizedBox(height: 12),
-                          // Quick Voice Mode Controls (Rapid Mode + Speech Lang)
+
+                          // Voice Engine Switcher
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            alignment: WrapAlignment.center,
+                            children: [
+                              ChoiceChip(
+                                avatar: const Icon(Icons.record_voice_over, size: 16),
+                                label: const Text('Smart Voice'),
+                                selected:
+                                    engine == VoiceEngineMode.browserSpeech,
+                                onSelected: (_) => _selectVoiceEngine(
+                                  VoiceEngineMode.browserSpeech,
+                                ),
+                              ),
+                              ChoiceChip(
+                                avatar: const Icon(Icons.auto_awesome, size: 16),
+                                label: const Text('Gemini Live AI'),
+                                selected: engine == VoiceEngineMode.geminiLive,
+                                onSelected: (_) => _selectVoiceEngine(
+                                  VoiceEngineMode.geminiLive,
+                                ),
+                              ),
+                              ChoiceChip(
+                                avatar: const Icon(Icons.graphic_eq, size: 16),
+                                label: const Text('Rapid Pulse'),
+                                selected:
+                                    engine == VoiceEngineMode.acousticPulse,
+                                onSelected: (_) => _selectVoiceEngine(
+                                  VoiceEngineMode.acousticPulse,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            engineHint,
+                            textAlign: TextAlign.center,
+                            style: Theme.of(context).textTheme.labelSmall
+                                ?.copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                          const SizedBox(height: 8),
+
+                          // Engine-specific quick controls
                           Wrap(
                             spacing: 8,
                             runSpacing: 6,
                             alignment: WrapAlignment.center,
                             children: [
-                              FilterChip(
-                                avatar: Icon(
-                                  Icons.bolt,
-                                  size: 16,
-                                  color: _controller.rapidMode
-                                      ? scheme.onSecondaryContainer
-                                      : scheme.primary,
+                              if (engine == VoiceEngineMode.geminiLive &&
+                                  !_controller.hasGeminiCredentials)
+                                FilledButton.tonalIcon(
+                                  onPressed: _showGeminiSetupDialog,
+                                  icon: const Icon(Icons.key, size: 16),
+                                  label: const Text('Connect Gemini Live'),
                                 ),
-                                label: Text(
-                                  _controller.rapidMode
-                                      ? 'Rapid Mode ($needPct%)'
-                                      : 'Rapid Mode',
+                              if (engine != VoiceEngineMode.acousticPulse)
+                                FilterChip(
+                                  avatar: Icon(
+                                    Icons.bolt,
+                                    size: 16,
+                                    color: _controller.rapidMode
+                                        ? scheme.onSecondaryContainer
+                                        : scheme.primary,
+                                  ),
+                                  label: Text(
+                                    _controller.rapidMode
+                                        ? 'Rapid Mode ($needPct%)'
+                                        : 'Rapid Mode',
+                                  ),
+                                  selected: _controller.rapidMode,
+                                  onSelected: _controller.setRapidMode,
                                 ),
-                                selected: _controller.rapidMode,
-                                onSelected: _controller.setRapidMode,
-                              ),
-                              if (available && _controller.localeId != null)
+                              if (engine == VoiceEngineMode.browserSpeech &&
+                                  available &&
+                                  _controller.localeId != null)
                                 ActionChip(
                                   avatar: const Icon(Icons.translate, size: 16),
                                   label: Text(
-                                    'Lang: ${_controller.localeId} • $needPct%',
+                                    '${_controller.localeId} • $needPct%',
                                   ),
                                   onPressed: _openSettingsSheet,
                                 ),
                             ],
                           ),
-                          const SizedBox(height: 18),
+                          const SizedBox(height: 10),
+
                           GestureDetector(
                             onTap: _handleRingTap,
                             child: AnimatedScale(
@@ -508,12 +770,13 @@ class _CounterScreenState extends State<CounterScreen>
                                   count: mantra.count,
                                   target: mantra.target,
                                   malasCompleted: mantra.malasCompleted,
+                                  size: 200,
                                 ),
                               ),
                             ),
                           ),
                           if (mantra.isComplete) ...[
-                            const SizedBox(height: 16),
+                            const SizedBox(height: 12),
                             FilledButton.icon(
                               onPressed: _controller.startNextMala,
                               icon: const Icon(Icons.celebration),
@@ -522,12 +785,13 @@ class _CounterScreenState extends State<CounterScreen>
                               ),
                             ),
                           ],
-                          const SizedBox(height: 22),
+                          const SizedBox(height: 14),
+
                           ScaleTransition(
                             scale: _pulseScale,
                             child: SizedBox(
-                              width: 84,
-                              height: 84,
+                              width: 76,
+                              height: 76,
                               child: ElevatedButton(
                                 onPressed: !available || mantra.isComplete
                                     ? null
@@ -545,17 +809,24 @@ class _CounterScreenState extends State<CounterScreen>
                                   listening
                                       ? Icons.stop_rounded
                                       : Icons.mic_rounded,
-                                  size: 38,
+                                  size: 34,
                                 ),
                               ),
                             ),
                           ),
-                          const SizedBox(height: 12),
+                          const SizedBox(height: 8),
                           Text(
                             mantra.isComplete
                                 ? 'Target reached!'
                                 : listening
-                                ? 'Listening continuously… chant at any pace'
+                                ? switch (engine) {
+                                    VoiceEngineMode.geminiLive =>
+                                      'Gemini Live AI listening… chant slow or fast',
+                                    VoiceEngineMode.acousticPulse =>
+                                      'Rapid Pulse listening… zero-latency mic',
+                                    VoiceEngineMode.browserSpeech =>
+                                      'Listening (${_controller.localeId ?? "hi-IN"})… chant now',
+                                  }
                                 : available
                                 ? 'Tap mic to start voice counting'
                                 : 'Manual bead mode active',
@@ -567,7 +838,25 @@ class _CounterScreenState extends State<CounterScreen>
                                       : scheme.onSurfaceVariant,
                                 ),
                           ),
-                          const SizedBox(height: 16),
+
+                          // Live mic energy meter for Gemini Live & Rapid Pulse
+                          if (listening &&
+                              (engine == VoiceEngineMode.geminiLive ||
+                                  engine == VoiceEngineMode.acousticPulse)) ...[
+                            const SizedBox(height: 10),
+                            SizedBox(
+                              width: 220,
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(4),
+                                child: LinearProgressIndicator(
+                                  value: _controller.audioLevel,
+                                  minHeight: 6,
+                                ),
+                              ),
+                            ),
+                          ],
+
+                          const SizedBox(height: 14),
                           Container(
                             width: double.infinity,
                             padding: const EdgeInsets.symmetric(
@@ -592,7 +881,9 @@ class _CounterScreenState extends State<CounterScreen>
                                   textAlign: TextAlign.center,
                                   style: Theme.of(context).textTheme.bodyMedium,
                                 ),
-                                if (_controller.lastHeard.isNotEmpty) ...[
+                                if (_controller.lastHeard.isNotEmpty &&
+                                    engine !=
+                                        VoiceEngineMode.acousticPulse) ...[
                                   const SizedBox(height: 4),
                                   Text(
                                     'Phonetic match: $scorePct% (need $needPct%)',
@@ -618,7 +909,9 @@ class _CounterScreenState extends State<CounterScreen>
                                 backgroundColor: Colors.green.shade100,
                                 side: BorderSide(color: Colors.green.shade300),
                                 label: Text(
-                                  '✓ Matched +${_controller.lastDelta} ($scorePct%)',
+                                  engine == VoiceEngineMode.acousticPulse
+                                      ? '✓ Pulse +${_controller.lastDelta}'
+                                      : '✓ Matched +${_controller.lastDelta} ($scorePct%)',
                                   style: TextStyle(
                                     color: Colors.green.shade900,
                                     fontWeight: FontWeight.w700,
@@ -638,7 +931,7 @@ class _CounterScreenState extends State<CounterScreen>
                               MatchFeedback.none => const SizedBox.shrink(),
                             },
                           ),
-                          const SizedBox(height: 16),
+                          const SizedBox(height: 14),
                           Wrap(
                             spacing: 12,
                             runSpacing: 10,
@@ -666,7 +959,7 @@ class _CounterScreenState extends State<CounterScreen>
                             ],
                           ),
                           if (isWide) ...[
-                            const SizedBox(height: 18),
+                            const SizedBox(height: 16),
                             Text(
                               'Shortcuts: Space / Enter (+1) • Backspace (−1) • M (Mic)',
                               style: Theme.of(context).textTheme.bodySmall
@@ -683,6 +976,133 @@ class _CounterScreenState extends State<CounterScreen>
           ),
         ),
       ),
+    );
+  }
+}
+
+class _GeminiSetupResult {
+  const _GeminiSetupResult({
+    required this.apiKey,
+    required this.proxyUrl,
+    required this.model,
+  });
+
+  final String apiKey;
+  final String proxyUrl;
+  final String model;
+}
+
+class _GeminiSetupDialog extends StatefulWidget {
+  const _GeminiSetupDialog({
+    required this.initialApiKey,
+    required this.initialProxyUrl,
+    required this.initialModel,
+  });
+
+  final String initialApiKey;
+  final String initialProxyUrl;
+  final String initialModel;
+
+  @override
+  State<_GeminiSetupDialog> createState() => _GeminiSetupDialogState();
+}
+
+class _GeminiSetupDialogState extends State<_GeminiSetupDialog> {
+  late final TextEditingController _apiKeyController;
+  late final TextEditingController _proxyController;
+  late final TextEditingController _modelController;
+  bool _obscureKey = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _apiKeyController = TextEditingController(text: widget.initialApiKey);
+    _proxyController = TextEditingController(text: widget.initialProxyUrl);
+    _modelController = TextEditingController(text: widget.initialModel);
+  }
+
+  @override
+  void dispose() {
+    _apiKeyController.dispose();
+    _proxyController.dispose();
+    _modelController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Configure Gemini Live AI'),
+      content: SizedBox(
+        width: 460,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Streams raw 16kHz microphone audio directly to Gemini Live API for neural slow/fast/approximate mantra recognition. Stored only in your browser.',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _apiKeyController,
+                obscureText: _obscureKey,
+                decoration: InputDecoration(
+                  labelText: 'Gemini API Key (from aistudio.google.com)',
+                  hintText: 'AIza...',
+                  border: const OutlineInputBorder(),
+                  suffixIcon: IconButton(
+                    icon: Icon(
+                      _obscureKey ? Icons.visibility : Icons.visibility_off,
+                    ),
+                    onPressed: () => setState(() => _obscureKey = !_obscureKey),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _proxyController,
+                decoration: const InputDecoration(
+                  labelText: 'OR Custom WebSocket Proxy URL (optional)',
+                  hintText: 'wss://your-worker.workers.dev',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _modelController,
+                decoration: const InputDecoration(
+                  labelText: 'Gemini Live Model ID',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () {
+            Navigator.of(context).pop(
+              _GeminiSetupResult(
+                apiKey: _apiKeyController.text.trim(),
+                proxyUrl: _proxyController.text.trim(),
+                model: _modelController.text.trim().isEmpty
+                    ? AppSettings.defaultGeminiLiveModel
+                    : _modelController.text.trim(),
+              ),
+            );
+          },
+          child: const Text('Save & Use Gemini Live'),
+        ),
+      ],
     );
   }
 }

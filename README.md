@@ -21,6 +21,22 @@ A responsive Flutter web & mobile application for counting mantra recitations vi
 
 ---
 
+## Voice Recognition Tech Stack (3 Production Engines)
+
+Switch engines anytime on the **Chant & Count** screen:
+
+1. **Gemini Live AI (`gemini-2.5-flash-native-audio-preview-12-2025`)** — *Production Neural Raw Audio*:
+   - Streams raw **16kHz 16-bit PCM microphone audio** via Web Audio API directly over bidirectional WebSocket (`BidiGenerateContent`).
+   - Primed with your exact mantra + aliases via `systemInstruction`, fusing real-time `inputAudioTranscription` AND raw-audio function calling (`record_mantra_jap`) with zero double-counting — accurately catching slow, fast, whispered, or approximate chants (e.g. `om nmh shivy`).
+   - Connect using either a free personal key from [Google AI Studio](https://aistudio.google.com/apikey) (stored locally in your browser only and stripped from exported backups) OR a self-hosted WebSocket proxy using [cloudflare-worker/gemini-live-proxy.js](cloudflare-worker/gemini-live-proxy.js) so mass users never need a key.
+2. **Smart Voice (Free — Hindi/Sanskrit `hi-IN` Fixed)**:
+   - Uses Chrome/Edge Web Speech API (`continuous = true`, `maxAlternatives = 5`, BCP-47 locales).
+   - Auto-detects Indic/Sanskrit mantras (`Om Namah Shivaya`, `Radha Radha`, `Hare Krishna`, etc.) to default to **`hi-IN`** instead of English `en-IN` (preventing English dictionary hallucinations), and rotates cleanly on finalized boundaries every 5 segments / 18s to eliminate Chrome's continuous-session decoder drift.
+3. **Rapid Pulse (100% On-Device, Zero-Latency Offline Mic VAD)**:
+   - Pure Web Audio API RMS energy-envelope detector with adaptive ambient noise floor and live volume bar — counts every spoken vocal burst in **< 30ms** offline at any speed (even ultra-fast Naam Jap).
+
+---
+
 ## How Mantra Matching Works
 
 The pure-Dart matcher in `lib/core/mantra_matcher.dart` handles both English/Latin phonetic spellings and Devanagari output:

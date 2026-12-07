@@ -138,7 +138,7 @@ class _MantraEditorDialogState extends State<MantraEditorDialog> {
         ).clamp(0.50, 0.95);
       }
       if (!_localeEditedManually && trimmed.isNotEmpty) {
-        _localeId = MantraMatcher.containsDevanagari(trimmed)
+        _localeId = MantraMatcher.isLikelyIndicMantra(trimmed)
             ? 'hi-IN'
             : 'en-IN';
       }

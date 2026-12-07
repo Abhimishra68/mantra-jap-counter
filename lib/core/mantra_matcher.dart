@@ -334,6 +334,74 @@ class MantraMatcher {
   static bool containsDevanagari(String text) =>
       _devanagariRange.hasMatch(text);
 
+  static const Set<String> _indicMantraStems = {
+    'om',
+    'aum',
+    'namah',
+    'namo',
+    'shiv',
+    'shiva',
+    'shivay',
+    'shivaya',
+    'radha',
+    'radhe',
+    'ram',
+    'rama',
+    'shri',
+    'sri',
+    'jai',
+    'krishna',
+    'krishn',
+    'hare',
+    'ganapataye',
+    'ganesh',
+    'ganesha',
+    'gam',
+    'gayatri',
+    'bhur',
+    'bhuvah',
+    'tryambakam',
+    'waheguru',
+    'satnam',
+    'vasudevaya',
+    'bhagavate',
+    'narayan',
+    'narayana',
+    'govind',
+    'govinda',
+    'hari',
+    'hanuman',
+    'durga',
+    'devi',
+    'kali',
+    'mata',
+    'guru',
+    'swaha',
+    'svaha',
+    'soham',
+    'mahadev',
+    'shambhu',
+    'mani',
+    'padme',
+    'hum',
+    'vitthal',
+    'vitthala',
+    'sai',
+    'baba',
+  };
+
+  /// Returns true when the mantra uses Devanagari or common Sanskrit/Hindi/
+  /// Indic devotional vocabulary where Chrome's `hi-IN` model vastly
+  /// outperforms `en-IN`.
+  static bool isLikelyIndicMantra(String text) {
+    if (containsDevanagari(text)) return true;
+    final lowerWords = text.toLowerCase().split(_nonAlpha);
+    for (final w in lowerWords) {
+      if (_indicMantraStems.contains(w)) return true;
+    }
+    return false;
+  }
+
   static double recommendedThreshold(String mantra) {
     final wordCount = phoneticWords(mantra).length;
     if (wordCount <= 2) return 0.80;

@@ -1,11 +1,11 @@
 {
-    "name": "Mantra Jap Counter",
-    "short_name": "Jap Counter",
+    "name": "mantra_jap_counter",
+    "short_name": "mantra_jap_counter",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#FFF8F0",
-    "theme_color": "#FF8F00",
-    "description": "Voice-verified Mantra Jap Counter and Month-Wise Naam Jap Tracker Web App.",
+    "background_color": "#0175C2",
+    "theme_color": "#0175C2",
+    "description": "A new Flutter project.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

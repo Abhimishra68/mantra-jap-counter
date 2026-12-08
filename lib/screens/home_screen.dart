@@ -1,74 +1,32 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../controllers/mantra_list_controller.dart';
 import '../models/mantra.dart';
-import '../widgets/mantra_editor_dialog.dart';
 import 'counter_screen.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({
-    super.key,
-    MantraListController? controller,
-    this.embedded = false,
-  }) : _externalController = controller;
+  const HomeScreen({super.key, MantraListController? controller})
+    : _externalController = controller;
 
   final MantraListController? _externalController;
-  final bool embedded;
-
-  static void openCounter(
-    BuildContext context,
-    MantraListController controller,
-    Mantra mantra,
-  ) {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => CounterScreen(
-          mantra: mantra,
-          autoAdvanceMala: controller.settings.autoAdvanceMala,
-          tapAnywhereToCount: controller.settings.tapAnywhereToCount,
-          initialSettings: controller.settings,
-          onAppSettingsChanged: controller.updateSettings,
-          onMantraChanged: (updated) {
-            controller.update(updated);
-          },
-          onJapProgress: (updated, delta, malaCompleted) {
-            controller.recordProgress(
-              updated,
-              delta,
-              malaCompleted: malaCompleted,
-            );
-          },
-          onSettingsChanged: ({autoAdvanceMala, tapAnywhereToCount}) {
-            controller.updateSettings(
-              controller.settings.copyWith(
-                autoAdvanceMala: autoAdvanceMala,
-                tapAnywhereToCount: tapAnywhereToCount,
-              ),
-            );
-          },
-        ),
-      ),
-    );
-  }
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
 class _HomeScreenState extends State<HomeScreen> {
+  static const List<int> _targetPresets = [11, 21, 51, 108, 1008];
+
   late final MantraListController _controller;
   late final bool _ownsController;
-  String _searchQuery = '';
-  String? _selectedCategory;
 
   @override
   void initState() {
     super.initState();
     _ownsController = widget._externalController == null;
     _controller = widget._externalController ?? MantraListController();
-    if (_ownsController) {
-      _controller.load();
-    }
+    _controller.load();
   }
 
   @override
@@ -80,112 +38,123 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _showMantraDialog({Mantra? existing}) async {
-    final result = await MantraEditorDialog.show(
-      context,
-      existing: existing,
-      existingMantraTexts: _controller.mantras.map((m) => m.text).toList(),
+    final formKey = GlobalKey<FormState>();
+    final textController = TextEditingController(text: existing?.text ?? '');
+    final targetController = TextEditingController(
+      text: '${existing?.target ?? 108}',
     );
-    if (result == null) return;
-    if (existing == null) {
-      final created = await _controller.add(
-        result.text,
-        result.target,
-        localeId: result.localeId,
-        threshold: result.threshold,
-        aliases: result.aliases,
-        category: result.category,
-      );
-      if (result.startImmediately && created != null && mounted) {
-        HomeScreen.openCounter(context, _controller, created);
-      }
-    } else {
-      await _controller.update(
-        existing.copyWith(
-          text: result.text,
-          target: result.target,
-          localeId: result.localeId,
-          clearLocaleId: result.localeId == null,
-          threshold: result.threshold,
-          aliases: result.aliases,
-          category: result.category,
-          clearCategory: result.category == null,
-        ),
-      );
-    }
-  }
+    var selectedChip = existing?.target ?? 108;
 
-  Future<void> _showPresetLibrary() async {
-    await showModalBottomSheet<void>(
+    final saved = await showDialog<bool>(
       context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (sheetContext) {
-        final existingTexts = _controller.mantras
-            .map((m) => m.text.toLowerCase())
-            .toSet();
-        return SafeArea(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.75,
-            ),
-            child: ListView(
-              shrinkWrap: true,
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
-              children: [
-                Text(
-                  'Popular Mantra Library',
-                  style: Theme.of(sheetContext).textTheme.titleLarge?.copyWith(
-                    fontWeight: FontWeight.w700,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              title: Text(existing == null ? 'Add Mantra' : 'Edit Mantra'),
+              content: SingleChildScrollView(
+                child: Form(
+                  key: formKey,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      TextFormField(
+                        controller: textController,
+                        decoration: const InputDecoration(
+                          labelText: 'Mantra',
+                          hintText: 'e.g. Om Namah Shivaya',
+                          border: OutlineInputBorder(),
+                        ),
+                        maxLines: 2,
+                        textCapitalization: TextCapitalization.sentences,
+                        validator: (value) {
+                          if (value == null || value.trim().isEmpty) {
+                            return 'Please enter a mantra';
+                          }
+                          return null;
+                        },
+                      ),
+                      const SizedBox(height: 16),
+                      TextFormField(
+                        controller: targetController,
+                        decoration: const InputDecoration(
+                          labelText: 'Target count',
+                          border: OutlineInputBorder(),
+                        ),
+                        keyboardType: TextInputType.number,
+                        inputFormatters: [
+                          FilteringTextInputFormatter.digitsOnly,
+                        ],
+                        onChanged: (value) {
+                          final parsed = int.tryParse(value);
+                          if (parsed != null) {
+                            setDialogState(() {
+                              selectedChip = parsed;
+                            });
+                          }
+                        },
+                        validator: (value) {
+                          final parsed = int.tryParse(value ?? '');
+                          if (parsed == null || parsed < 1) {
+                            return 'Enter a target of at least 1';
+                          }
+                          return null;
+                        },
+                      ),
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: _targetPresets.map((preset) {
+                          return ChoiceChip(
+                            label: Text('$preset'),
+                            selected: selectedChip == preset,
+                            onSelected: (_) {
+                              setDialogState(() {
+                                selectedChip = preset;
+                                targetController.text = '$preset';
+                              });
+                            },
+                          );
+                        }).toList(),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  'Tap any mantra to add it to your list.',
-                  style: Theme.of(sheetContext).textTheme.bodySmall?.copyWith(
-                    color: Theme.of(sheetContext).colorScheme.onSurfaceVariant,
-                  ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(false),
+                  child: const Text('Cancel'),
                 ),
-                const SizedBox(height: 12),
-                for (final preset in MantraListController.presetLibrary)
-                  Card(
-                    child: ListTile(
-                      title: Text(
-                        preset.text,
-                        style: const TextStyle(fontWeight: FontWeight.w600),
-                      ),
-                      subtitle: Text(
-                        '${preset.category} • Target ${preset.target}',
-                      ),
-                      trailing: existingTexts.contains(preset.text.toLowerCase())
-                          ? const Icon(Icons.check_circle, color: Colors.green)
-                          : FilledButton.tonal(
-                              onPressed: () async {
-                                await _controller.add(
-                                  preset.text,
-                                  preset.target,
-                                  category: preset.category,
-                                );
-                                if (sheetContext.mounted) {
-                                  Navigator.of(sheetContext).pop();
-                                }
-                                if (mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                      content: Text('Added "${preset.text}"'),
-                                    ),
-                                  );
-                                }
-                              },
-                              child: const Text('Add'),
-                            ),
-                    ),
-                  ),
+                FilledButton(
+                  onPressed: () {
+                    if (formKey.currentState?.validate() ?? false) {
+                      Navigator.of(dialogContext).pop(true);
+                    }
+                  },
+                  child: Text(existing == null ? 'Add' : 'Save'),
+                ),
               ],
-            ),
-          ),
+            );
+          },
         );
       },
     );
+
+    if (saved == true) {
+      final text = textController.text.trim();
+      final target = int.parse(targetController.text.trim());
+      if (existing == null) {
+        await _controller.add(text, target);
+      } else {
+        await _controller.update(existing.copyWith(text: text, target: target));
+      }
+    }
+
+    textController.dispose();
+    targetController.dispose();
   }
 
   Future<void> _confirmDelete(Mantra mantra) async {
@@ -193,9 +162,7 @@ class _HomeScreenState extends State<HomeScreen> {
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Delete mantra?'),
-        content: Text(
-          'Delete "${mantra.text}"? Historical monthly stats for past chants are preserved.',
-        ),
+        content: Text('Delete "${mantra.text}" and its saved progress?'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(false),
@@ -213,96 +180,128 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Widget _buildBody(BuildContext context) {
+  void _openCounter(Mantra mantra) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => CounterScreen(
+          mantra: mantra,
+          onMantraChanged: (updated) {
+            _controller.update(updated);
+          },
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
 
-    return ListenableBuilder(
-      listenable: _controller,
-      builder: (context, _) {
-        if (_controller.isLoading) {
-          return const Center(child: CircularProgressIndicator());
-        }
-
-        final allMantras = _controller.mantras;
-        final categories = _controller.categories;
-        if (_selectedCategory != null && !categories.contains(_selectedCategory)) {
-          _selectedCategory = null;
-        }
-
-        final query = _searchQuery.trim().toLowerCase();
-        final mantras = allMantras.where((m) {
-          if (_selectedCategory != null && m.category != _selectedCategory) {
-            return false;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Mantra Jap Counter')),
+      body: ListenableBuilder(
+        listenable: _controller,
+        builder: (context, _) {
+          if (_controller.isLoading) {
+            return const Center(child: CircularProgressIndicator());
           }
-          if (query.isEmpty) return true;
-          final inText = m.text.toLowerCase().contains(query);
-          final inAliases = m.aliases.any(
-            (a) => a.toLowerCase().contains(query),
-          );
-          final inCat = (m.category ?? '').toLowerCase().contains(query);
-          return inText || inAliases || inCat;
-        }).toList();
 
-        final today = _controller.todayCount();
-        final monthTotal = _controller.thisMonthCount();
-        final streak = _controller.currentStreak();
-        final goal = _controller.settings.dailyGoal;
-        final goalProgress = _controller.dailyGoalProgress();
+          final mantras = _controller.mantras;
+          if (mantras.isEmpty) {
+            return Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.self_improvement,
+                      size: 64,
+                      color: scheme.primary,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      'No mantras added yet',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Tap "Add Mantra" below to set a mantra and target.',
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }
 
-        return Align(
-          alignment: Alignment.topCenter,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 960),
-            child: ListView(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 92),
-              children: [
-                // Daily & Monthly Summary Banner
-                Card(
-                  color: scheme.primaryContainer.withValues(alpha: 0.45),
+          return ListView.separated(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 88),
+            itemCount: mantras.length,
+            separatorBuilder: (_, _) => const SizedBox(height: 10),
+            itemBuilder: (context, index) {
+              final mantra = mantras[index];
+              return Card(
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: () => _openCounter(mantra),
                   child: Padding(
-                    padding: const EdgeInsets.all(16),
+                    padding: const EdgeInsets.fromLTRB(16, 14, 8, 14),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Wrap(
-                          spacing: 16,
-                          runSpacing: 10,
-                          alignment: WrapAlignment.spaceBetween,
-                          crossAxisAlignment: WrapCrossAlignment.center,
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'Today\'s Naam Jap',
-                                  style: Theme.of(context).textTheme.labelMedium
-                                      ?.copyWith(color: scheme.onSurfaceVariant),
-                                ),
-                                Text(
-                                  '$today / $goal',
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .headlineSmall
-                                      ?.copyWith(fontWeight: FontWeight.w800),
-                                ),
-                              ],
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    mantra.text,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .titleMedium
+                                        ?.copyWith(fontWeight: FontWeight.w700),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    '${mantra.count} / ${mantra.target}  •  Malas: ${mantra.malasCompleted}',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodyMedium
+                                        ?.copyWith(
+                                          color: scheme.onSurfaceVariant,
+                                        ),
+                                  ),
+                                ],
+                              ),
                             ),
-                            Wrap(
-                              spacing: 12,
-                              runSpacing: 8,
-                              children: [
-                                _SummaryPill(
-                                  icon: Icons.calendar_month,
-                                  label: 'This Month: $monthTotal',
+                            PopupMenuButton<String>(
+                              onSelected: (action) {
+                                switch (action) {
+                                  case 'edit':
+                                    _showMantraDialog(existing: mantra);
+                                  case 'reset':
+                                    _controller.resetCount(mantra.id);
+                                  case 'delete':
+                                    _confirmDelete(mantra);
+                                }
+                              },
+                              itemBuilder: (context) => const [
+                                PopupMenuItem(
+                                  value: 'edit',
+                                  child: Text('Edit'),
                                 ),
-                                _SummaryPill(
-                                  icon: Icons.local_fire_department,
-                                  label: 'Streak: $streak d',
+                                PopupMenuItem(
+                                  value: 'reset',
+                                  child: Text('Reset count'),
                                 ),
-                                _SummaryPill(
-                                  icon: Icons.all_inclusive,
-                                  label:
-                                      'Total: ${_controller.history.allTimeTotal}',
+                                PopupMenuItem(
+                                  value: 'delete',
+                                  child: Text('Delete'),
                                 ),
                               ],
                             ),
@@ -312,315 +311,23 @@ class _HomeScreenState extends State<HomeScreen> {
                         ClipRRect(
                           borderRadius: BorderRadius.circular(6),
                           child: LinearProgressIndicator(
-                            value: goalProgress,
-                            minHeight: 8,
+                            value: mantra.progress,
+                            minHeight: 7,
                           ),
                         ),
                       ],
                     ),
                   ),
                 ),
-                const SizedBox(height: 10),
-
-                // Toolbar: Search + Custom Mantra + Preset Library
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 8,
-                  alignment: WrapAlignment.spaceBetween,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    if (allMantras.length > 3)
-                      SizedBox(
-                        width: 260,
-                        child: TextField(
-                          decoration: const InputDecoration(
-                            hintText: 'Search mantras…',
-                            prefixIcon: Icon(Icons.search, size: 20),
-                            isDense: true,
-                            border: OutlineInputBorder(),
-                          ),
-                          onChanged: (v) => setState(() => _searchQuery = v),
-                        ),
-                      ),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        FilledButton.tonalIcon(
-                          onPressed: () => _showMantraDialog(),
-                          icon: const Icon(Icons.add, size: 18),
-                          label: const Text('Custom Mantra'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: _showPresetLibrary,
-                          icon: const Icon(Icons.library_books, size: 18),
-                          label: const Text('Preset Library'),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-                if (categories.isNotEmpty) ...[
-                  const SizedBox(height: 10),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 6,
-                    children: [
-                      ChoiceChip(
-                        label: const Text('All'),
-                        selected: _selectedCategory == null,
-                        onSelected: (_) =>
-                            setState(() => _selectedCategory = null),
-                      ),
-                      for (final cat in categories)
-                        ChoiceChip(
-                          label: Text(cat),
-                          selected: _selectedCategory == cat,
-                          onSelected: (sel) => setState(
-                            () => _selectedCategory = sel ? cat : null,
-                          ),
-                        ),
-                    ],
-                  ),
-                ],
-                const SizedBox(height: 10),
-
-                if (allMantras.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 48),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.self_improvement,
-                          size: 64,
-                          color: scheme.primary,
-                        ),
-                        const SizedBox(height: 12),
-                        Text(
-                          'No mantras added yet',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          'Tap "Add Mantra" below or pick from the Preset Library.',
-                          textAlign: TextAlign.center,
-                          style: Theme.of(context).textTheme.bodyMedium
-                              ?.copyWith(color: scheme.onSurfaceVariant),
-                        ),
-                      ],
-                    ),
-                  )
-                else if (mantras.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 32),
-                    child: Center(
-                      child: Text(
-                        'No mantras match the current filter',
-                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                  )
-                else
-                  for (final mantra in mantras) ...[
-                    Card(
-                      clipBehavior: Clip.antiAlias,
-                      child: InkWell(
-                        onTap: () => HomeScreen.openCounter(
-                          context,
-                          _controller,
-                          mantra,
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 14, 8, 14),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          mantra.text,
-                                          style: Theme.of(context)
-                                              .textTheme
-                                              .titleMedium
-                                              ?.copyWith(
-                                                fontWeight: FontWeight.w700,
-                                              ),
-                                        ),
-                                        if (mantra.category != null ||
-                                            mantra.aliases.isNotEmpty) ...[
-                                          const SizedBox(height: 6),
-                                          Wrap(
-                                            spacing: 6,
-                                            runSpacing: 4,
-                                            children: [
-                                              if (mantra.category != null)
-                                                _TagBadge(
-                                                  label: mantra.category!,
-                                                  color: scheme.secondaryContainer,
-                                                  textColor:
-                                                      scheme.onSecondaryContainer,
-                                                ),
-                                              if (mantra.aliases.isNotEmpty)
-                                                _TagBadge(
-                                                  label:
-                                                      '${mantra.aliases.length} variant${mantra.aliases.length == 1 ? '' : 's'}',
-                                                  color: scheme
-                                                      .surfaceContainerHighest,
-                                                  textColor:
-                                                      scheme.onSurfaceVariant,
-                                                ),
-                                            ],
-                                          ),
-                                        ],
-                                        const SizedBox(height: 6),
-                                        Text(
-                                          '${mantra.count} / ${mantra.target}  •  Malas: ${mantra.malasCompleted}  •  Lifetime: ${mantra.lifetimeCount}',
-                                          style: Theme.of(context)
-                                              .textTheme
-                                              .bodyMedium
-                                              ?.copyWith(
-                                                color: scheme.onSurfaceVariant,
-                                              ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  PopupMenuButton<String>(
-                                    onSelected: (action) {
-                                      switch (action) {
-                                        case 'edit':
-                                          _showMantraDialog(existing: mantra);
-                                        case 'reset':
-                                          _controller.resetCount(mantra.id);
-                                        case 'delete':
-                                          _confirmDelete(mantra);
-                                      }
-                                    },
-                                    itemBuilder: (context) => const [
-                                      PopupMenuItem(
-                                        value: 'edit',
-                                        child: Text('Edit'),
-                                      ),
-                                      PopupMenuItem(
-                                        value: 'reset',
-                                        child: Text('Reset count'),
-                                      ),
-                                      PopupMenuItem(
-                                        value: 'delete',
-                                        child: Text('Delete'),
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 10),
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(6),
-                                child: LinearProgressIndicator(
-                                  value: mantra.progress,
-                                  minHeight: 7,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                  ],
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (widget.embedded) {
-      return _buildBody(context);
-    }
-
-    return Scaffold(
-      appBar: AppBar(title: const Text('Mantra Jap Counter')),
-      body: _buildBody(context),
+              );
+            },
+          );
+        },
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => _showMantraDialog(),
         icon: const Icon(Icons.add),
         label: const Text('Add Mantra'),
-      ),
-    );
-  }
-}
-
-class _SummaryPill extends StatelessWidget {
-  const _SummaryPill({required this.icon, required this.label});
-
-  final IconData icon;
-  final String label;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: scheme.outlineVariant.withValues(alpha: 0.6)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 15, color: scheme.primary),
-          const SizedBox(width: 5),
-          Text(
-            label,
-            style: Theme.of(
-              context,
-            ).textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w700),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _TagBadge extends StatelessWidget {
-  const _TagBadge({
-    required this.label,
-    required this.color,
-    required this.textColor,
-  });
-
-  final String label;
-  final Color color;
-  final Color textColor;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-      decoration: BoxDecoration(
-        color: color,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Text(
-        label,
-        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: textColor,
-          fontWeight: FontWeight.w600,
-        ),
       ),
     );
   }

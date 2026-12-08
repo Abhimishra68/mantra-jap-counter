@@ -58,7 +58,7 @@ class JapCounterController extends ChangeNotifier {
   }
 
   static const Duration whisperFlowWindow = Duration(seconds: 10);
-  static const int _maxTraceEntries = 8;
+  static const int _maxTraceEntries = 40;
 
   static final List<LocaleName> webFallbackLocales = [
     LocaleName('hi-IN', 'Hindi / Sanskrit (India) — Best for Mantras'),
@@ -94,6 +94,7 @@ class JapCounterController extends ChangeNotifier {
   // session rotations and clear only on manual stop/reset or silence timeout.
   final Map<int, int> _segmentCounts = {};
   final Map<int, int> _segmentToolCounts = {};
+  final Map<int, String> _segmentLastText = {};
   String _carriedTail = '';
   DateTime? _lastSegmentAt;
   DateTime? _lastConfirmedFlowAt;
@@ -101,6 +102,9 @@ class JapCounterController extends ChangeNotifier {
   final List<String> _traceLog = [];
 
   String lastHeard = '';
+  String lastHeardPhonetics = '';
+  List<String> lastAlternatives = const [];
+  String lastDecisionReason = 'Tap mic to start live monitoring…';
   double lastMatchScore = 0.0;
   bool lastMatchWasWhisper = false;
   double audioLevel = 0.0;
@@ -127,8 +131,38 @@ class JapCounterController extends ChangeNotifier {
   bool get isListening => _wantListening;
   int get consecutiveErrors => _consecutiveErrors;
   List<String> get traceLog => List.unmodifiable(_traceLog);
+  String get targetPhoneticKey => _matcher.targetKey;
+  String? get whisperAnchorKey => _matcher.whisperAnchorKey;
   bool get hasGeminiCredentials =>
       geminiApiKey.trim().isNotEmpty || geminiProxyUrl.trim().isNotEmpty;
+
+  String buildDiagnosticReport() {
+    final buf = StringBuffer()
+      ..writeln('=== Mantra Jap Counter — Live Mic & Match Monitor ===')
+      ..writeln('Mantra: "${_mantra.text}"')
+      ..writeln('Target Phonetics: "${_matcher.targetKey}" (words: ${_matcher.targetWords})')
+      ..writeln('Whisper Anchor: "${_matcher.whisperAnchorKey ?? "none"}" (assist=$whisperAssist, flowActive=$isWhisperFlowActive)')
+      ..writeln('Aliases: ${_mantra.aliases}')
+      ..writeln('Engine: ${voiceEngineMode.name} | Locale: ${localeId ?? "auto"} | Listening: $_wantListening')
+      ..writeln('Strictness: ${(_mantra.threshold * 100).round()}% (Effective: ${(effectiveThreshold * 100).round()}%, rapidMode=$rapidMode)')
+      ..writeln('Count: ${_mantra.count} / ${_mantra.target} | Lifetime: ${_mantra.lifetimeCount}')
+      ..writeln('Last Heard: "$lastHeard"')
+      ..writeln('Last Heard Phonetics: "$lastHeardPhonetics"')
+      ..writeln('Last Alternatives: $lastAlternatives')
+      ..writeln('Last Score: ${(lastMatchScore * 100).round()}%')
+      ..writeln('Last Decision: $lastDecisionReason')
+      ..writeln('Status: ${statusMessage.isEmpty ? "OK" : statusMessage}')
+      ..writeln('\n--- Live Event Trace (newest first) ---');
+    for (final line in _traceLog) {
+      buf.writeln(line);
+    }
+    return buf.toString().trim();
+  }
+
+  void clearTraceLog() {
+    _traceLog.clear();
+    notifyListeners();
+  }
 
   bool get isWhisperFlowActive => _isInWhisperFlow(DateTime.now());
 
@@ -158,12 +192,14 @@ class JapCounterController extends ChangeNotifier {
   void _resetSegmentIndicesOnly() {
     _segmentCounts.clear();
     _segmentToolCounts.clear();
+    _segmentLastText.clear();
   }
 
   /// Full state reset on manual stop, engine switch, or count reset.
   void _resetAllStreamState() {
     _segmentCounts.clear();
     _segmentToolCounts.clear();
+    _segmentLastText.clear();
     _carriedTail = '';
     _lastSegmentAt = null;
     _lastConfirmedFlowAt = null;
@@ -171,10 +207,22 @@ class JapCounterController extends ChangeNotifier {
   }
 
   void _appendTrace(String entry) {
-    _traceLog.insert(0, entry);
+    final now = DateTime.now();
+    final ts =
+        '${now.hour.toString().padLeft(2, '0')}:'
+        '${now.minute.toString().padLeft(2, '0')}:'
+        '${now.second.toString().padLeft(2, '0')}.'
+        '${now.millisecond.toString().padLeft(3, '0')}';
+    _traceLog.insert(0, '[$ts] $entry');
     if (_traceLog.length > _maxTraceEntries) {
       _traceLog.removeRange(_maxTraceEntries, _traceLog.length);
     }
+  }
+
+  void _onEngineDiagnostic(String message) {
+    if (_disposed) return;
+    _appendTrace(message);
+    notifyListeners();
   }
 
   Future<void> init() async {
@@ -305,8 +353,10 @@ class JapCounterController extends ChangeNotifier {
         localeId: cfg.localeId,
         config: cfg,
         onAudioLevel: _onAudioLevel,
+        onDiagnostic: _onEngineDiagnostic,
       );
-    } catch (_) {
+    } catch (e) {
+      _appendTrace('⚠ listen() exception: $e');
       if (_wantListening && !_disposed) {
         _scheduleRestart();
       }
@@ -424,21 +474,42 @@ class JapCounterController extends ChangeNotifier {
         .toList(growable: false);
     if (rawAlts.isEmpty) return;
 
+    // Microsoft Edge safety: if Edge reuses the same segmentIndex for a
+    // brand-new shorter disjoint phrase without firing `onend`, reset the
+    // stale count for that slot so the new utterance isn't swallowed.
+    final prevText = _segmentLastText[event.segmentIndex];
+    if (prevText != null &&
+        (_segmentCounts[event.segmentIndex] ?? 0) > 0 &&
+        rawAlts.first.length * 2 < prevText.length &&
+        !prevText.toLowerCase().contains(rawAlts.first.toLowerCase())) {
+      _segmentCounts[event.segmentIndex] = 0;
+      _appendTrace(
+        '⚠ Browser overwrote seg#${event.segmentIndex} -> reset slot count',
+      );
+    }
+    _segmentLastText[event.segmentIndex] = rawAlts.first;
+
     final candidates = <String>[
       ...rawAlts,
       if (_carriedTail.isNotEmpty)
         for (final alt in rawAlts) '$_carriedTail $alt',
     ];
 
+    final flowBefore = _isInWhisperFlow(now);
     final analysis = _matcher.analyzeAlternatives(
       candidates,
       allowWhisperFlow: whisperAssist,
-      hasPriorFlow: _isInWhisperFlow(now),
+      hasPriorFlow: flowBefore,
     );
     lastHeard = rawAlts.first;
+    lastAlternatives = rawAlts;
+    lastHeardPhonetics = phoneticWords(rawAlts.first).join(' ');
     lastMatchScore = analysis.bestScore;
 
+    final scorePct = (analysis.bestScore * 100).round();
+    final needPct = (effectiveThreshold * 100).round();
     final prevCount = _segmentCounts[event.segmentIndex] ?? 0;
+
     if (analysis.count > prevCount) {
       final delta = analysis.count - prevCount;
       _segmentCounts[event.segmentIndex] = analysis.count;
@@ -448,15 +519,21 @@ class JapCounterController extends ChangeNotifier {
       _increment(delta);
       feedback = MatchFeedback.matched;
       final tag = lastMatchWasWhisper ? 'Whisper flow' : 'Matched';
-      _appendTrace(
-        '✓ +$delta $tag (${(analysis.bestScore * 100).round()}%): "$lastHeard"',
-      );
-    } else if (event.isFinal && prevCount == 0) {
-      feedback = MatchFeedback.notMatched;
-      lastMatchWasWhisper = false;
-      _appendTrace(
-        '✗ Skipped (${(analysis.bestScore * 100).round()}%): "$lastHeard"',
-      );
+      lastDecisionReason =
+          '✓ +$delta $tag ($scorePct% >= $needPct%) • "$lastHeard" [$lastHeardPhonetics]';
+      _appendTrace(lastDecisionReason);
+    } else if (analysis.count == prevCount && prevCount > 0) {
+      lastDecisionReason =
+          'Already counted $prevCount× in seg#${event.segmentIndex} (waiting for next chant)';
+    } else {
+      lastDecisionReason =
+          '✗ Mismatch ($scorePct% < $needPct%): heard [$lastHeardPhonetics] vs target [${_matcher.targetKey}]'
+          '${!flowBefore && whisperAssist ? " • Say full mantra once to lock Whisper Flow" : ""}';
+      if (event.isFinal && prevCount == 0) {
+        feedback = MatchFeedback.notMatched;
+        lastMatchWasWhisper = false;
+        _appendTrace(lastDecisionReason);
+      }
     }
 
     if (event.isFinal) {

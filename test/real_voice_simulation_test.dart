@@ -43,10 +43,12 @@ class _ReplaySpeechEngine implements SpeechEngine {
     String? localeId,
     SpeechEngineConfig? config,
     void Function(double level)? onAudioLevel,
+    void Function(String message)? onDiagnostic,
   }) async {
     _onSegment = onSegment;
     _listening = true;
     listenCalls++;
+    onDiagnostic?.call('SESSION #$listenCalls start');
   }
 
   @override
@@ -297,6 +299,50 @@ void main() {
           }
         }
         expect(count, 10);
+      },
+    );
+
+    test(
+      'Scenario D (Microsoft Edge quirk): silent segment-0 overwrite resets slot counter & populates Live Monitor report',
+      () async {
+        final fake = _ReplaySpeechEngine();
+        final controller = JapCounterController(
+          mantra: Mantra(
+            id: 'shiv',
+            text: 'Om Namah Shivaya',
+            target: 108,
+            createdAt: DateTime(2026, 12, 8),
+          ),
+          onMantraChanged: (_) {},
+          speechEngine: fake,
+        );
+
+        await controller.init();
+        await controller.startListening();
+
+        // Edge accumulates 3 chants in segment 0
+        fake.emit(
+          'ओम नमः शिवाय ओम नमः शिवाय ओम नमः शिवाय',
+          segmentIndex: 0,
+          isFinal: false,
+        );
+        expect(controller.mantra.count, 3);
+
+        // Edge silently resets segment 0 to a brand-new disjoint short utterance
+        // (without firing onend!). Must NOT be swallowed by stale prevCount=3!
+        fake.emit(
+          'om nmh shivy',
+          segmentIndex: 0,
+          isFinal: true,
+        );
+        expect(controller.mantra.count, 4);
+
+        final report = controller.buildDiagnosticReport();
+        expect(report, contains('Target Phonetics: "omnamsivay"'));
+        expect(report, contains('Last Heard: "om nmh shivy"'));
+        expect(report, contains('Live Event Trace'));
+
+        controller.dispose();
       },
     );
   });

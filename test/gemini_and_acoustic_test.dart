@@ -44,6 +44,7 @@ class _MultiModeFakeEngine implements SpeechEngine {
     String? localeId,
     SpeechEngineConfig? config,
     void Function(double level)? onAudioLevel,
+    void Function(String message)? onDiagnostic,
   }) async {
     lastConfig = config;
     _onSegment = onSegment;

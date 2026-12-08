@@ -53,6 +53,7 @@ class _CounterScreenState extends State<CounterScreen>
   final FocusNode _keyboardFocusNode = FocusNode();
   bool _completionDialogOpen = false;
   bool _completionHandledForCycle = false;
+  bool _showLiveMonitor = false;
   double _ringTapScale = 1.0;
 
   @override
@@ -596,6 +597,17 @@ class _CounterScreenState extends State<CounterScreen>
             title: const Text('Chant & Count'),
             actions: [
               IconButton(
+                onPressed: () =>
+                    setState(() => _showLiveMonitor = !_showLiveMonitor),
+                icon: Icon(
+                  _showLiveMonitor
+                      ? Icons.monitor_heart
+                      : Icons.monitor_heart_outlined,
+                  color: _showLiveMonitor ? scheme.primary : null,
+                ),
+                tooltip: 'Live Mic & Mismatch Monitor',
+              ),
+              IconButton(
                 onPressed: _openSettingsSheet,
                 icon: const Icon(Icons.settings),
                 tooltip: 'Settings',
@@ -979,7 +991,27 @@ class _CounterScreenState extends State<CounterScreen>
                                   ?.copyWith(color: scheme.onSurfaceVariant),
                             ),
                           ],
-                          if (_controller.traceLog.isNotEmpty) ...[
+                          if (_showLiveMonitor) ...[
+                            const SizedBox(height: 14),
+                            _LiveMonitorCard(
+                              controller: _controller,
+                              onCopyReport: () async {
+                                await Clipboard.setData(
+                                  ClipboardData(
+                                    text: _controller.buildDiagnosticReport(),
+                                  ),
+                                );
+                                if (!mounted) return;
+                                ScaffoldMessenger.of(this.context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      'Live diagnostic report copied! Paste it to analyze any mismatch.',
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ] else if (_controller.traceLog.isNotEmpty) ...[
                             const SizedBox(height: 10),
                             ExpansionTile(
                               tilePadding: EdgeInsets.zero,
@@ -989,7 +1021,7 @@ class _CounterScreenState extends State<CounterScreen>
                                     ?.copyWith(color: scheme.onSurfaceVariant),
                               ),
                               children: [
-                                for (final line in _controller.traceLog)
+                                for (final line in _controller.traceLog.take(8))
                                   Align(
                                     alignment: Alignment.centerLeft,
                                     child: Padding(
@@ -1018,6 +1050,159 @@ class _CounterScreenState extends State<CounterScreen>
               );
             },
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LiveMonitorCard extends StatelessWidget {
+  const _LiveMonitorCard({
+    required this.controller,
+    required this.onCopyReport,
+  });
+
+  final JapCounterController controller;
+  final VoidCallback onCopyReport;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final needPct = (controller.effectiveThreshold * 100).round();
+    final scorePct = (controller.lastMatchScore * 100).round();
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest.withValues(alpha: 0.65),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: scheme.primary.withValues(alpha: 0.5)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.monitor_heart, size: 18, color: scheme.primary),
+                  const SizedBox(width: 6),
+                  Text(
+                    'Live Mic & Match Monitor',
+                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ],
+              ),
+              Wrap(
+                spacing: 6,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: controller.clearTraceLog,
+                    icon: const Icon(Icons.delete_outline, size: 15),
+                    label: const Text('Clear'),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: onCopyReport,
+                    icon: const Icon(Icons.copy, size: 15),
+                    label: const Text('Copy Report'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          const Divider(height: 14),
+          _kv(
+            context,
+            'Engine / Lang',
+            '${controller.voiceEngineMode.name} • ${controller.localeId ?? "auto"} • Need $needPct%',
+          ),
+          _kv(
+            context,
+            'Target Phonetic',
+            '[${controller.targetPhoneticKey}]  (anchor: ${controller.whisperAnchorKey ?? "none"}, flow: ${controller.isWhisperFlowActive ? "ACTIVE" : "cold"})',
+          ),
+          _kv(
+            context,
+            'Mic Detected',
+            controller.lastAlternatives.isEmpty
+                ? '—'
+                : controller.lastAlternatives.map((a) => '"$a"').join(' | '),
+          ),
+          _kv(
+            context,
+            'Heard Phonetic',
+            controller.lastHeardPhonetics.isEmpty
+                ? '—'
+                : '[${controller.lastHeardPhonetics}]  ($scorePct%)',
+          ),
+          _kv(context, 'Why / Decision', controller.lastDecisionReason),
+          const SizedBox(height: 8),
+          Text(
+            'Event Stream (${controller.traceLog.length}):',
+            style: Theme.of(
+              context,
+            ).textTheme.labelSmall?.copyWith(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 4),
+          Container(
+            width: double.infinity,
+            constraints: const BoxConstraints(maxHeight: 190),
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: scheme.surface,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: scheme.outlineVariant.withValues(alpha: 0.6),
+              ),
+            ),
+            child: controller.traceLog.isEmpty
+                ? Text(
+                    'Start the mic and chant to stream live Edge/Chrome diagnostics…',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  )
+                : ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: controller.traceLog.length,
+                    itemBuilder: (context, idx) => Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 1.5),
+                      child: Text(
+                        controller.traceLog[idx],
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          fontFamily: 'monospace',
+                          fontSize: 11,
+                        ),
+                      ),
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _kv(BuildContext context, String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 3),
+      child: RichText(
+        text: TextSpan(
+          style: Theme.of(context).textTheme.bodySmall,
+          children: [
+            TextSpan(
+              text: '$label: ',
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+            TextSpan(text: value),
+          ],
         ),
       ),
     );

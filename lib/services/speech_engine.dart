@@ -80,6 +80,7 @@ abstract class SpeechEngine {
     String? localeId,
     SpeechEngineConfig? config,
     void Function(double level)? onAudioLevel,
+    void Function(String message)? onDiagnostic,
   });
 
   Future<void> stop();
@@ -484,6 +485,7 @@ class DefaultSpeechEngine implements SpeechEngine {
     String? localeId,
     SpeechEngineConfig? config,
     void Function(double level)? onAudioLevel,
+    void Function(String message)? onDiagnostic,
   }) {
     return _speech.listen(
       onResult: (result) {

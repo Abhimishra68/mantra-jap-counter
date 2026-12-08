@@ -19,6 +19,20 @@ SpeechEngine createPlatformSpeechEngine([SpeechToText? speech]) {
 // Shared Browser Web Audio Helpers (Wasm-safe pure dart:js_interop)
 // ---------------------------------------------------------------------------
 
+String _detectBrowserName() {
+  try {
+    final nav = globalContext['navigator'];
+    if (nav != null && nav.isA<JSObject>()) {
+      final ua = ((nav as JSObject)['userAgent'] as JSString?)?.toDart ?? '';
+      if (ua.contains('Edg/')) return 'Microsoft Edge';
+      if (ua.contains('Chrome/')) return 'Google Chrome';
+      if (ua.contains('Safari/')) return 'Safari';
+      if (ua.contains('Firefox/')) return 'Firefox';
+    }
+  } catch (_) {}
+  return 'Web Browser';
+}
+
 bool _hasBrowserMediaDevices() {
   final nav = globalContext['navigator'];
   if (nav == null || !nav.isA<JSObject>()) return false;
@@ -146,7 +160,12 @@ class WebSpeechEngine implements SpeechEngine {
   bool _listening = false;
   int _generation = 0;
   int _finalSegmentsInSession = 0;
+  int _lastResultsLen = 0;
+  int _segmentEpochOffset = 0;
   DateTime? _sessionStartedAt;
+  DateTime? _lastActivityAt;
+  Timer? _rotationWatchdog;
+  Timer? _activityWatchdog;
 
   void Function(String status)? _onStatus;
   void Function(SpeechRecognitionError error)? _onError;
@@ -191,6 +210,7 @@ class WebSpeechEngine implements SpeechEngine {
     String? localeId,
     SpeechEngineConfig? config,
     void Function(double level)? onAudioLevel,
+    void Function(String message)? onDiagnostic,
   }) async {
     final ctor = _constructor();
     if (ctor == null) {
@@ -207,7 +227,14 @@ class WebSpeechEngine implements SpeechEngine {
 
     final gen = ++_generation;
     _finalSegmentsInSession = 0;
+    _lastResultsLen = 0;
+    _segmentEpochOffset = 0;
     _sessionStartedAt = DateTime.now();
+    _lastActivityAt = _sessionStartedAt;
+
+    final lang = normalizeBcp47Locale(localeId ?? config?.localeId);
+    final browser = _detectBrowserName();
+    onDiagnostic?.call('SESSION #$gen start • $browser • lang=$lang');
 
     final rec = ctor.callAsConstructor<JSObject>();
     _recognition = rec;
@@ -215,17 +242,38 @@ class WebSpeechEngine implements SpeechEngine {
     rec['continuous'] = true.toJS;
     rec['interimResults'] = true.toJS;
     rec['maxAlternatives'] = 5.toJS;
-    rec['lang'] = normalizeBcp47Locale(localeId ?? config?.localeId).toJS;
+    rec['lang'] = lang.toJS;
 
     rec['onstart'] = (() {
       if (gen != _generation) return;
       _listening = true;
+      _lastActivityAt = DateTime.now();
+      onDiagnostic?.call('MIC ACTIVE (onstart)');
       _onStatus?.call('listening');
+    }).toJS;
+
+    rec['onsoundstart'] = (() {
+      if (gen != _generation) return;
+      _lastActivityAt = DateTime.now();
+    }).toJS;
+
+    rec['onspeechstart'] = (() {
+      if (gen != _generation) return;
+      _lastActivityAt = DateTime.now();
+      onDiagnostic?.call('SPEECH DETECTED (onspeechstart)');
+    }).toJS;
+
+    rec['onnomatch'] = (() {
+      if (gen != _generation) return;
+      _lastActivityAt = DateTime.now();
+      onDiagnostic?.call('NO MATCH from browser STT (onnomatch)');
     }).toJS;
 
     rec['onend'] = (() {
       if (gen != _generation) return;
+      _cancelWatchdogs();
       _listening = false;
+      onDiagnostic?.call('SESSION #$gen ended (onend) -> reconnecting');
       _onStatus?.call('done');
     }).toJS;
 
@@ -236,18 +284,39 @@ class WebSpeechEngine implements SpeechEngine {
           errCode == 'not-allowed' ||
           errCode == 'service-not-allowed' ||
           errCode == 'audio-capture';
-      if (isPermanent) {
-        _listening = false;
+      onDiagnostic?.call(
+        'STT ERROR: "$errCode"${isPermanent ? " (permanent)" : " -> recycling mic"}',
+      );
+      // Critical Microsoft Edge fix: Edge often drops `onend` after `network`
+      // or `no-speech` errors. Always mark `_listening = false` and abort
+      // faulted instances so the controller can cleanly spin up a fresh session.
+      _cancelWatchdogs();
+      _listening = false;
+      if (errCode == 'network' || errCode == 'aborted' || isPermanent) {
+        try {
+          rec.callMethod<JSAny?>('abort'.toJS);
+        } catch (_) {}
       }
       _onError?.call(SpeechRecognitionError(errCode, isPermanent));
     }).toJS;
 
     rec['onresult'] = ((JSObject event) {
       if (gen != _generation) return;
+      _lastActivityAt = DateTime.now();
       final startIdx = (event['resultIndex'] as JSNumber?)?.toDartInt ?? 0;
       final results = event['results'] as JSObject?;
       if (results == null) return;
       final len = (results['length'] as JSNumber?)?.toDartInt ?? 0;
+
+      // Critical Microsoft Edge fix: detect silent mid-session `event.results`
+      // array resets so new utterances at index 0 aren't swallowed by prior counts.
+      if (len < _lastResultsLen) {
+        _segmentEpochOffset += max(1, _lastResultsLen);
+        onDiagnostic?.call(
+          '⚠ Edge silent results reset (len $_lastResultsLen -> $len) • offset=$_segmentEpochOffset',
+        );
+      }
+      _lastResultsLen = len;
 
       var sawFinal = false;
       for (var i = startIdx; i < len; i++) {
@@ -271,9 +340,14 @@ class WebSpeechEngine implements SpeechEngine {
           _finalSegmentsInSession++;
         }
 
+        final virtualIdx = _segmentEpochOffset + i;
+        onDiagnostic?.call(
+          'RAW seg#$virtualIdx [${isFinal ? "FINAL" : "interim"}]: ${alts.map((a) => '"$a"').join(" | ")}',
+        );
+
         onSegment(
           SpeechSegmentEvent(
-            segmentIndex: i,
+            segmentIndex: virtualIdx,
             alternatives: alts,
             isFinal: isFinal,
             isContinuousStream: true,
@@ -281,24 +355,59 @@ class WebSpeechEngine implements SpeechEngine {
         );
       }
 
-      // Refresh Chrome's recognition engine cleanly after several finalized
-      // utterances so the language model never accumulates drift.
+      // Refresh recognition engine cleanly after several finalized utterances
+      // so neither Chrome nor Edge accumulates decoder drift.
       if (sawFinal && _sessionStartedAt != null) {
         final age = DateTime.now().difference(_sessionStartedAt!);
         if (_finalSegmentsInSession >= _maxFinalSegmentsPerSession ||
             age >= _maxSessionAgeBeforeRotate) {
+          onDiagnostic?.call('Anti-drift rotation triggered -> refreshing session');
           try {
             rec.callMethod<JSAny?>('stop'.toJS);
           } catch (_) {}
+          // Edge dropped-onend watchdog: if onend doesn't fire within 1.2s,
+          // force-abort and notify controller to start a fresh instance.
+          _rotationWatchdog?.cancel();
+          _rotationWatchdog = Timer(const Duration(milliseconds: 1200), () {
+            if (gen != _generation || !_listening) return;
+            onDiagnostic?.call(
+              '⚠ Edge dropped onend on rotation -> forcing fresh session',
+            );
+            _teardownCurrent(abort: true);
+            _onStatus?.call('done');
+          });
         }
       }
     }).toJS;
+
+    // Edge zombie-mic watchdog: if no speech/sound/result arrives for 14s,
+    // recycle the recognizer cleanly so the mic never silently dies.
+    _activityWatchdog = Timer.periodic(const Duration(seconds: 4), (_) {
+      if (gen != _generation || !_listening) return;
+      final last = _lastActivityAt;
+      if (last != null &&
+          DateTime.now().difference(last) >= const Duration(seconds: 14)) {
+        onDiagnostic?.call(
+          '⚠ 14s idle/stall watchdog -> refreshing browser recognizer',
+        );
+        _teardownCurrent(abort: true);
+        _onStatus?.call('done');
+      }
+    });
 
     rec.callMethod<JSAny?>('start'.toJS);
     _listening = true;
   }
 
+  void _cancelWatchdogs() {
+    _rotationWatchdog?.cancel();
+    _rotationWatchdog = null;
+    _activityWatchdog?.cancel();
+    _activityWatchdog = null;
+  }
+
   void _teardownCurrent({required bool abort}) {
+    _cancelWatchdogs();
     final prev = _recognition;
     _recognition = null;
     _listening = false;
@@ -372,6 +481,7 @@ class GeminiLiveWebSpeechEngine implements SpeechEngine {
     String? localeId,
     SpeechEngineConfig? config,
     void Function(double level)? onAudioLevel,
+    void Function(String message)? onDiagnostic,
   }) async {
     final cfg = config ?? const SpeechEngineConfig();
     if (cfg.geminiApiKey.trim().isEmpty && cfg.geminiProxyUrl.trim().isEmpty) {
@@ -389,6 +499,9 @@ class GeminiLiveWebSpeechEngine implements SpeechEngine {
     _setupComplete = false;
     _turnIndex = 0;
     _turnTranscript.clear();
+    onDiagnostic?.call(
+      'GEMINI LIVE connecting (${_detectBrowserName()}) • model=${cfg.geminiModel}',
+    );
 
     // Acquire microphone stream first so browser prompts cleanly on user tap.
     try {
@@ -712,6 +825,7 @@ class AcousticPulseWebEngine implements SpeechEngine {
     String? localeId,
     SpeechEngineConfig? config,
     void Function(double level)? onAudioLevel,
+    void Function(String message)? onDiagnostic,
   }) async {
     await _teardown();
     final gen = ++_generation;
@@ -723,6 +837,9 @@ class AcousticPulseWebEngine implements SpeechEngine {
         minGapMs: config.acousticMinGapMs,
       );
     }
+    onDiagnostic?.call(
+      'RAPID PULSE active (${_detectBrowserName()}) • sens=${(_detector.sensitivity * 100).round()}% • gap=${_detector.minGapMs}ms',
+    );
 
     try {
       _mediaStream = await _openMicrophoneStream();
@@ -873,6 +990,7 @@ class AdaptiveWebSpeechEngine implements SpeechEngine {
     String? localeId,
     SpeechEngineConfig? config,
     void Function(double level)? onAudioLevel,
+    void Function(String message)? onDiagnostic,
   }) async {
     await _active.stop();
     final mode = config?.mode ?? VoiceEngineMode.browserSpeech;
@@ -886,6 +1004,7 @@ class AdaptiveWebSpeechEngine implements SpeechEngine {
       localeId: localeId,
       config: config,
       onAudioLevel: onAudioLevel,
+      onDiagnostic: onDiagnostic,
     );
   }
 

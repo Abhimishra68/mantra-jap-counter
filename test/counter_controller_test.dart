@@ -52,6 +52,7 @@ class FakeSpeechEngine implements SpeechEngine {
     String? localeId,
     SpeechEngineConfig? config,
     void Function(double level)? onAudioLevel,
+    void Function(String message)? onDiagnostic,
   }) async {
     _onSegment = onSegment;
     lastLocaleId = localeId ?? config?.localeId;

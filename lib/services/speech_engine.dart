@@ -157,14 +157,18 @@ class GeminiLiveProtocol {
     final instruction =
         'You are a silent, ultra-low-latency real-time Mantra Jap Counter engine. '
         'The user is chanting the target mantra: "$mantraText".$variantsNote '
-        'Listen carefully to the live audio stream. Detect EVERY complete recitation '
-        'of this mantra whether spoken slowly, very rapidly, softly/whispered, in Hindi, '
-        'Sanskrit, or Indian/English accent, or slightly slurred/approximate '
-        '(e.g. dropped vowels or rapid merged words like "om nmh shivy"). '
-        'Whenever you hear one or more complete recitations, immediately invoke the '
-        'tool `record_mantra_jap` with `count` (integer >= 1) and `heard` (short transcript). '
-        'Ignore silence, breathing, ambient noise, or unrelated conversation. '
-        'Do not hold a conversation or speak back; focus solely on accurate counting.';
+        'Listen carefully to the live audio stream. In real Naam Jap, users often '
+        'chant continuously with zero pauses between repetitions and gradually shift '
+        'into soft whispered (Upamshu) chanting where leading syllables like "om" or '
+        '"namah" become very quiet while the main name (e.g. "shivay") stays audible. '
+        'Detect EVERY complete recitation — whether spoken slowly, rapidly, softly/'
+        'whispered, in Hindi/Sanskrit/English accent, or slurred/approximate '
+        '(e.g. "om nmh shivy", "om shivay", "namah shivay", or rhythmic whispered '
+        'repetitions during continuous chanting). '
+        'Immediately invoke `record_mantra_jap` with `count` (integer >= 1) and '
+        '`heard` (short transcript) whenever you hear one or more recitations. '
+        'Ignore breath inhales, silence, ambient room noise, or unrelated speech. '
+        'Do not speak back or hold a conversation.';
 
     return {
       'setup': {
@@ -306,18 +310,26 @@ class GeminiLiveProtocol {
 class AcousticPulseDetector {
   AcousticPulseDetector({
     double sensitivity = 0.55,
-    int minGapMs = 300,
+    int minGapMs = 700,
     this.minBurstMs = 110,
+    this.maxBreathZcr = 0.36,
   }) : _sensitivity = sensitivity.clamp(0.10, 1.0),
-       _minGapMs = minGapMs.clamp(140, 1500);
+       _minGapMs = minGapMs.clamp(140, 2000);
 
   double _sensitivity;
   int _minGapMs;
   final int minBurstMs;
 
-  double _noiseFloor = 0.015;
+  /// Frames whose zero-crossing rate exceeds [maxBreathZcr] (sharp breath
+  /// inhales / hiss / mic taps) are rejected as non-chant noise.
+  final double maxBreathZcr;
+
+  double _noiseFloor = 0.012;
   bool _inBurst = false;
   bool _firedThisBurst = false;
+  bool _sawValley = false;
+  double _burstPeak = 0.0;
+  double _valleyMin = 1.0;
   int _burstStartMs = 0;
   int _lastPulseMs = -10000;
 
@@ -327,57 +339,111 @@ class AcousticPulseDetector {
 
   void updateConfig({double? sensitivity, int? minGapMs}) {
     if (sensitivity != null) _sensitivity = sensitivity.clamp(0.10, 1.0);
-    if (minGapMs != null) _minGapMs = minGapMs.clamp(140, 1500);
+    if (minGapMs != null) _minGapMs = minGapMs.clamp(140, 2000);
   }
 
   void reset() {
-    _noiseFloor = 0.015;
+    _noiseFloor = 0.012;
     _inBurst = false;
     _firedThisBurst = false;
+    _sawValley = false;
+    _burstPeak = 0.0;
+    _valleyMin = 1.0;
     _burstStartMs = 0;
     _lastPulseMs = -10000;
   }
 
   double get triggerThreshold {
-    // sensitivity 1.0 -> soft whispers trigger (~1.9x floor + 0.012)
-    // sensitivity 0.1 -> loud speech required (~4.6x floor + 0.055)
-    final mult = 4.9 - (_sensitivity * 3.0);
-    final bias = 0.060 - (_sensitivity * 0.048);
-    return (_noiseFloor * mult + bias).clamp(0.018, 0.35);
+    // sensitivity 1.0 -> soft Upamshu whispers trigger (~1.65x floor + 0.008)
+    // sensitivity 0.1 -> loud speech required (~4.4x floor + 0.050)
+    final mult = 4.65 - (_sensitivity * 3.0);
+    final bias = 0.054 - (_sensitivity * 0.046);
+    return (_noiseFloor * mult + bias).clamp(0.014, 0.35);
   }
 
   double get releaseThreshold => triggerThreshold * 0.65;
 
-  /// Feeds an RMS audio energy sample in `[0.0, 1.0]` with monotonic
-  /// [timestampMs]. Returns `true` when a distinct vocal chant pulse fires.
-  bool processFrame(double rms, int timestampMs) {
+  /// Feeds an RMS audio energy sample in `[0.0, 1.0]`, optional zero-crossing
+  /// rate [zcr] in `[0.0, 1.0]`, and monotonic [timestampMs].
+  ///
+  /// Handles three real-world Naam Jap patterns:
+  /// 1. Standard chants with brief pauses (silence release + onset).
+  /// 2. Continuous no-pause chanting (`Om Namah Shivay—Om Namah Shivay`) via
+  ///    relative valley-to-peak re-arming even when energy stays above noise floor.
+  /// 3. Breath inhales (`zcr > maxBreathZcr`) rejected cleanly, while gradual
+  ///    loud -> soft whisper transitions stay tracked above the room noise floor.
+  bool processFrame(double rms, int timestampMs, {double zcr = 0.08}) {
     final level = rms.clamp(0.0, 1.0);
     final trig = triggerThreshold;
     final rel = releaseThreshold;
+
+    // Reject sharp high-ZCR pure inhale hiss / mic tap spikes.
+    if (zcr > maxBreathZcr) {
+      if (_inBurst && level < rel) {
+        _inBurst = false;
+        _firedThisBurst = false;
+        _sawValley = false;
+        _burstPeak = 0.0;
+      }
+      return false;
+    }
 
     if (!_inBurst) {
       if (level >= trig) {
         _inBurst = true;
         _firedThisBurst = false;
+        _sawValley = false;
+        _burstPeak = level;
+        _valleyMin = level;
         _burstStartMs = timestampMs;
       } else {
-        // Slowly adapt ambient noise floor during non-burst frames.
-        _noiseFloor = (_noiseFloor * 0.94 + level * 0.06).clamp(0.004, 0.12);
+        // Adapt ambient room noise floor smoothly during non-burst frames.
+        _noiseFloor = (_noiseFloor * 0.94 + level * 0.06).clamp(0.004, 0.10);
       }
       return false;
     }
 
-    // Currently inside a vocal burst
+    // Full silence release re-arms immediately for the next chant.
     if (level < rel) {
       _inBurst = false;
       _firedThisBurst = false;
+      _sawValley = false;
+      _burstPeak = 0.0;
+      _valleyMin = 1.0;
       return false;
+    }
+
+    // Track local envelope peak inside this burst.
+    if (level > _burstPeak) {
+      _burstPeak = level;
+    }
+
+    // Continuous chanting valley-to-peak re-arming:
+    // If we already counted this burst and energy dips to <= 62% of peak
+    // (the natural cadence dip between back-to-back chants with zero silence),
+    // mark a valley; when energy rises back >= 1.25x the valley after minGapMs,
+    // start a fresh chant pulse cleanly!
+    if (_firedThisBurst) {
+      if (level <= _burstPeak * 0.62) {
+        _sawValley = true;
+        if (level < _valleyMin) _valleyMin = level;
+      } else if (_sawValley &&
+          level >= max(trig, _valleyMin * 1.25) &&
+          (timestampMs - _lastPulseMs) >= _minGapMs) {
+        _firedThisBurst = false;
+        _sawValley = false;
+        _burstPeak = level;
+        _valleyMin = level;
+        _burstStartMs = timestampMs;
+      }
     }
 
     if (!_firedThisBurst &&
         (timestampMs - _burstStartMs) >= minBurstMs &&
         (timestampMs - _lastPulseMs) >= _minGapMs) {
       _firedThisBurst = true;
+      _sawValley = false;
+      _valleyMin = level;
       _lastPulseMs = timestampMs;
       return true;
     }

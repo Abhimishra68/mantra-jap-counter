@@ -18,7 +18,7 @@ class AppSettings {
     this.geminiProxyUrl = '',
     this.geminiModel = defaultGeminiLiveModel,
     this.acousticSensitivity = 0.55,
-    this.acousticMinGapMs = 300,
+    this.acousticMinGapMs = 0, // 0 = auto-scaled per mantra length
   });
 
   final ThemeMode themeMode;
@@ -59,8 +59,9 @@ class AppSettings {
       geminiModel: nextModel.isEmpty ? defaultGeminiLiveModel : nextModel,
       acousticSensitivity:
           (acousticSensitivity ?? this.acousticSensitivity).clamp(0.10, 1.0),
-      acousticMinGapMs:
-          (acousticMinGapMs ?? this.acousticMinGapMs).clamp(140, 1500),
+      acousticMinGapMs: acousticMinGapMs == null
+          ? this.acousticMinGapMs
+          : (acousticMinGapMs <= 0 ? 0 : acousticMinGapMs.clamp(140, 2000)),
     );
   }
 
@@ -101,7 +102,7 @@ class AppSettings {
 
     final rawModel = json['geminiModel']?.toString().trim() ?? '';
     final rawSens = (json['acousticSensitivity'] as num?)?.toDouble() ?? 0.55;
-    final rawGap = (json['acousticMinGapMs'] as num?)?.toInt() ?? 300;
+    final rawGap = (json['acousticMinGapMs'] as num?)?.toInt() ?? 0;
 
     return AppSettings(
       themeMode: mode,
@@ -113,7 +114,7 @@ class AppSettings {
       geminiProxyUrl: json['geminiProxyUrl']?.toString().trim() ?? '',
       geminiModel: rawModel.isEmpty ? defaultGeminiLiveModel : rawModel,
       acousticSensitivity: rawSens.clamp(0.10, 1.0),
-      acousticMinGapMs: rawGap.clamp(140, 1500),
+      acousticMinGapMs: rawGap <= 0 ? 0 : rawGap.clamp(140, 2000),
     );
   }
 }

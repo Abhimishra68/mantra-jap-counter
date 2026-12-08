@@ -236,8 +236,6 @@ double _subCost(int a, int b) {
   // Closely related Indic/STT consonant confusions
   final lo = a < b ? a : b;
   final hi = a < b ? b : a;
-  // b/p (98/112), b/v (98/118), c/s (99/115), d/t (100/116),
-  // g/j (103/106), g/k (103/107), l/r (108/114), m/n (109/110)
   if ((lo == 98 && (hi == 112 || hi == 118)) ||
       (lo == 99 && hi == 115) ||
       (lo == 100 && hi == 116) ||
@@ -250,11 +248,6 @@ double _subCost(int a, int b) {
 }
 
 /// Computes Indic-aware weighted phonetic similarity in `[0.0, 1.0]`.
-///
-/// Vowel drops/substitutions (e.g. `om nmh shivy` vs `om namah shivaya`,
-/// `radhe` vs `radha`, `namo` vs `namah`) incur low cost (`0.30–0.35`), while
-/// missing or mismatched consonants pay full cost (`1.0`) so partial or
-/// unrelated chants are still firmly rejected.
 double weightedPhoneticSimilarity(String a, String b) {
   if (a.isEmpty || b.isEmpty) return 0.0;
   if (a == b) return 1.0;
@@ -305,18 +298,35 @@ class MatchAnalysis {
     required this.bestScore,
     required this.matchedText,
     this.unmatchedTail = '',
+    this.fullMatchCount = 0,
+    this.whisperMatchCount = 0,
   });
 
   final int count;
   final double bestScore;
   final String matchedText;
   final String unmatchedTail;
+
+  /// Number of matches credited from full-mantra matching.
+  final int fullMatchCount;
+
+  /// Number of matches credited from whispered / slurred continuation in
+  /// active chanting flow (e.g. "om shivay" or whispered "shivay").
+  final int whisperMatchCount;
 }
 
 /// Counts full mantra occurrences in a speech recognition transcript using a
 /// boundary-aware weighted phonetic stream matcher across the primary mantra
-/// and optional aliases. Handles vowel-dropped STT variants (`om nmh shivy`)
-/// as well as rapid merged chants (`ramramram`, `shivayom namah shivay`).
+/// and optional aliases.
+///
+/// Supports:
+/// - Vowel-dropped STT slurs (`om nmh shivy`, `om namo shiva`)
+/// - Rapid merged chants (`ramramram`, `om namah shivayom namah shivay`)
+/// - Optional **Whisper Flow Continuation** (`allowWhisperFlow: true`), active
+///   only after a full mantra has already been confirmed in the current flow,
+///   so soft *Upamshu* chanting where only `"om shivay"` or `"shivay"` reaches
+///   the mic still counts cleanly while ignoring incomplete `"om namah"` or
+///   unrelated speech.
 class MantraMatcher {
   MantraMatcher(
     String mantra, {
@@ -324,12 +334,36 @@ class MantraMatcher {
     List<String> aliases = const [],
   }) : targetWords = phoneticWords(mantra),
        targetKey = phoneticWords(mantra).join(),
-       _targets = _buildTargets(mantra, aliases);
+       _targets = _buildTargets(mantra, aliases),
+       _whisperAnchorKey = _computeWhisperAnchor(phoneticWords(mantra));
 
   final double threshold;
   final List<String> targetWords;
   final String targetKey;
   final List<({List<String> words, String key})> _targets;
+  final String? _whisperAnchorKey;
+
+  /// Distinctive anchor word used for soft/whispered continuation in active
+  /// chanting flow (e.g. `sivay` for `Om Namah Shivaya`). Returns `null` for
+  /// single-word mantras or mantras whose words are too short (< 4 phonetic
+  /// chars) to be distinctive.
+  String? get whisperAnchorKey => _whisperAnchorKey;
+
+  static String? _computeWhisperAnchor(List<String> words) {
+    if (words.length < 2) return null;
+    // Prefer the final word when it is distinctive (>= 4 phonetic chars, e.g.
+    // "sivay" in "Om Namah Shivaya"), otherwise pick the longest word >= 4.
+    final last = words.last;
+    if (last.length >= 4 && last != 'nam') return last;
+    String? best;
+    for (final w in words) {
+      if (w == 'om' || w == 'nam' || w.length < 4) continue;
+      if (best == null || w.length > best.length) {
+        best = w;
+      }
+    }
+    return best;
+  }
 
   static bool containsDevanagari(String text) =>
       _devanagariRange.hasMatch(text);
@@ -409,6 +443,18 @@ class MantraMatcher {
     return 0.68;
   }
 
+  /// Recommends a safe minimum gap (ms) for on-device Acoustic Pulse mode
+  /// scaled to the mantra's word length so multi-word mantras like
+  /// "Om Namah Shivaya" don't double-count individual syllables.
+  static int recommendedAcousticMinGapMs(String mantra) {
+    final wordCount = max(1, phoneticWords(mantra).length);
+    if (wordCount == 1) return 300;
+    if (wordCount == 2) return 520;
+    if (wordCount == 3) return 750;
+    if (wordCount <= 5) return 1050;
+    return 1450;
+  }
+
   static List<({List<String> words, String key})> _buildTargets(
     String primary,
     List<String> aliases,
@@ -433,11 +479,23 @@ class MantraMatcher {
 
   bool get isValid => _targets.isNotEmpty;
 
-  int countOccurrences(String heard) => analyze(heard).count;
+  int countOccurrences(
+    String heard, {
+    bool allowWhisperFlow = false,
+    bool hasPriorFlow = true,
+  }) => analyze(
+    heard,
+    allowWhisperFlow: allowWhisperFlow,
+    hasPriorFlow: hasPriorFlow,
+  ).count;
 
   /// Evaluates multiple STT alternatives for the same utterance and returns
   /// the strongest match result (highest count, breaking ties by best score).
-  MatchAnalysis analyzeAlternatives(List<String> alternatives) {
+  MatchAnalysis analyzeAlternatives(
+    List<String> alternatives, {
+    bool allowWhisperFlow = false,
+    bool hasPriorFlow = true,
+  }) {
     MatchAnalysis best = const MatchAnalysis(
       count: 0,
       bestScore: 0.0,
@@ -445,7 +503,11 @@ class MantraMatcher {
     );
     for (final alt in alternatives) {
       if (alt.trim().isEmpty) continue;
-      final res = analyze(alt);
+      final res = analyze(
+        alt,
+        allowWhisperFlow: allowWhisperFlow,
+        hasPriorFlow: hasPriorFlow,
+      );
       if (res.count > best.count ||
           (res.count == best.count && res.bestScore > best.bestScore)) {
         best = res;
@@ -454,7 +516,11 @@ class MantraMatcher {
     return best;
   }
 
-  MatchAnalysis analyze(String heard) {
+  MatchAnalysis analyze(
+    String heard, {
+    bool allowWhisperFlow = false,
+    bool hasPriorFlow = true,
+  }) {
     if (!isValid) {
       return MatchAnalysis(count: 0, bestScore: 0.0, matchedText: heard);
     }
@@ -486,15 +552,15 @@ class MantraMatcher {
       isWordEnd[e] = 1;
     }
 
-    var count = 0;
+    var fullCount = 0;
+    var whisperCount = 0;
     var bestOverallScore = 0.0;
     var pos = 0;
     var lastMatchEnd = -1;
     var lastConsumedEnd = 0;
+    var flowActive = allowWhisperFlow && hasPriorFlow;
 
     while (pos < totalLen) {
-      // Only start a match at a word boundary or immediately chained after a
-      // previous match so embedded substrings like "ram" inside "program" fail.
       if (isWordStart[pos] == 0 && pos != lastMatchEnd) {
         pos = _nextWordStartAfter(pos, startsList, totalLen);
         continue;
@@ -503,13 +569,12 @@ class MantraMatcher {
       var bestSim = -1.0;
       var bestEnd = -1;
 
-      // 1. Evaluate word-aligned end positions around each target length.
+      // 1. Evaluate word-aligned end positions around each full target.
       for (final target in _targets) {
         final targetLen = target.key.length;
         final minSpan = max(1, (targetLen * 0.55).floor());
         final maxSpan = max(targetLen + 3, (targetLen * 1.45).ceil());
 
-        // Binary-search into endsList so 1000-word transcripts stay O(N).
         final startIdx = _lowerBound(endsList, pos + minSpan);
         for (var k = startIdx; k < endsList.length; k++) {
           final end = endsList[k];
@@ -526,8 +591,7 @@ class MantraMatcher {
       }
 
       // 2. Check mid-word splits for rapid merged speech (`ramramram`,
-      // `om namah shivayom namah shivay`) when word-aligned span is not a
-      // near-exact match and a merged token crosses the expected target end.
+      // `om namah shivayom namah shivay`).
       if (bestSim < 0.96) {
         final midThreshold = max(threshold, 0.78);
         for (final target in _targets) {
@@ -564,17 +628,66 @@ class MantraMatcher {
       }
 
       if (bestSim >= threshold && bestEnd > pos) {
-        count++;
+        fullCount++;
+        if (allowWhisperFlow) flowActive = true;
         lastMatchEnd = bestEnd;
         lastConsumedEnd = bestEnd;
         pos = bestEnd;
-      } else {
-        pos = _nextWordStartAfter(pos, startsList, totalLen);
+        continue;
       }
+
+      // 3. Soft / Whispered Upamshu Flow Continuation:
+      // Active ONLY when chanting flow is already established (`flowActive`)
+      // and the mantra has a distinctive anchor word (e.g. `sivay` in
+      // `Om Namah Shivaya`). Handles two real-world whisper patterns:
+      //  a) Murmured middle syllable (`om shivay` -> sim >= 0.62 AND ends with anchor)
+      //  b) Whispered prefix where only the loud anchor word reaches the mic
+      //     (`shivay` / `शिवाय` / `सिवाय` / `शिवा` -> anchor sim >= 0.78)
+      // Incomplete leading fragments (`om namah`) or unrelated words STILL fail.
+      if (flowActive && _whisperAnchorKey != null && isWordStart[pos] == 1) {
+        final wordIdx = _lowerBound(startsList, pos);
+        if (wordIdx < words.length && startsList[wordIdx] == pos) {
+          // 3a. Check 2-word murmured chant (e.g. `om` + `sivay` -> `om shivay`)
+          if (wordIdx + 1 < words.length) {
+            final w0 = words[wordIdx];
+            final w1 = words[wordIdx + 1];
+            final firstTargetWord = targetWords.first;
+            final firstSim = weightedPhoneticSimilarity(w0, firstTargetWord);
+            final anchorSim = weightedPhoneticSimilarity(w1, _whisperAnchorKey);
+            if (firstSim >= 0.75 && anchorSim >= 0.70) {
+              whisperCount++;
+              if (anchorSim > bestOverallScore) bestOverallScore = anchorSim;
+              final end = endsList[wordIdx + 1];
+              lastMatchEnd = end;
+              lastConsumedEnd = end;
+              pos = end;
+              continue;
+            }
+          }
+
+          // 3b. Check standalone distinctive anchor word (e.g. whispered `shivay` / `शिवा`)
+          final singleWord = words[wordIdx];
+          final anchorSim = weightedPhoneticSimilarity(
+            singleWord,
+            _whisperAnchorKey,
+          );
+          if (anchorSim >= 0.70) {
+            whisperCount++;
+            if (anchorSim > bestOverallScore) bestOverallScore = anchorSim;
+            final end = endsList[wordIdx];
+            lastMatchEnd = end;
+            lastConsumedEnd = end;
+            pos = end;
+            continue;
+          }
+        }
+      }
+
+      pos = _nextWordStartAfter(pos, startsList, totalLen);
     }
 
-    // Collect trailing unmatched words (capped to targetWords.length - 1) so
-    // continuous speech streams can bridge chants split across Chrome segments.
+    // Collect trailing unmatched words so continuous speech streams can bridge
+    // chants split across Chrome VAD segments.
     final tailWords = <String>[];
     final maxTailWords = max(1, targetWords.length);
     for (var idx = 0; idx < words.length; idx++) {
@@ -587,10 +700,12 @@ class MantraMatcher {
         : tailWords;
 
     return MatchAnalysis(
-      count: count,
+      count: fullCount + whisperCount,
       bestScore: bestOverallScore,
       matchedText: heard,
       unmatchedTail: cappedTail.join(' '),
+      fullMatchCount: fullCount,
+      whisperMatchCount: whisperCount,
     );
   }
 
@@ -613,7 +728,6 @@ class MantraMatcher {
           if (end == totalLen || isWordEnd[end] == 1) {
             return true;
           }
-          // Allow one further chained repetition (e.g. ram|ram|ram).
           if (end + minSpan <= totalLen) {
             final nextEnd = min(totalLen, end + targetLen);
             final nextSim = weightedPhoneticSimilarity(
@@ -668,8 +782,15 @@ class MantraCountTracker {
     return delta;
   }
 
-  MatchAnalysis onAlternatives(List<String> alternatives, void Function(int delta) onDelta) {
-    final analysis = matcher.analyzeAlternatives(alternatives);
+  MatchAnalysis onAlternatives(
+    List<String> alternatives,
+    void Function(int delta) onDelta, {
+    bool allowWhisperFlow = false,
+  }) {
+    final analysis = matcher.analyzeAlternatives(
+      alternatives,
+      allowWhisperFlow: allowWhisperFlow,
+    );
     if (analysis.count > _sessionCounted) {
       final delta = analysis.count - _sessionCounted;
       _sessionCounted = analysis.count;

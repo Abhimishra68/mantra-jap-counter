@@ -381,10 +381,12 @@ class _CounterScreenState extends State<CounterScreen>
                         ],
                       ),
                       Slider(
-                        value: _controller.acousticMinGapMs.toDouble(),
+                        value: _controller.acousticMinGapMs
+                            .toDouble()
+                            .clamp(150, 2000),
                         min: 150,
-                        max: 1200,
-                        divisions: 21,
+                        max: 2000,
+                        divisions: 37,
                         onChanged: (v) {
                           final ms = v.round();
                           _controller.setAcousticConfig(minGapMs: ms);
@@ -494,6 +496,15 @@ class _CounterScreenState extends State<CounterScreen>
                         ),
                         value: _controller.rapidMode,
                         onChanged: _controller.setRapidMode,
+                      ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Whisper / Soft Jap flow assist'),
+                        subtitle: const Text(
+                          'After confirming the full mantra, keeps counting soft whispered recitations (Upamshu jap) when leading syllables are faint',
+                        ),
+                        value: _controller.whisperAssist,
+                        onChanged: _controller.setWhisperAssist,
                       ),
                     ],
 
@@ -911,6 +922,8 @@ class _CounterScreenState extends State<CounterScreen>
                                 label: Text(
                                   engine == VoiceEngineMode.acousticPulse
                                       ? '✓ Pulse +${_controller.lastDelta}'
+                                      : _controller.lastMatchWasWhisper
+                                      ? '✓ Whisper flow +${_controller.lastDelta}'
                                       : '✓ Matched +${_controller.lastDelta} ($scorePct%)',
                                   style: TextStyle(
                                     color: Colors.green.shade900,
@@ -959,11 +972,42 @@ class _CounterScreenState extends State<CounterScreen>
                             ],
                           ),
                           if (isWide) ...[
-                            const SizedBox(height: 16),
+                            const SizedBox(height: 14),
                             Text(
                               'Shortcuts: Space / Enter (+1) • Backspace (−1) • M (Mic)',
                               style: Theme.of(context).textTheme.bodySmall
                                   ?.copyWith(color: scheme.onSurfaceVariant),
+                            ),
+                          ],
+                          if (_controller.traceLog.isNotEmpty) ...[
+                            const SizedBox(height: 10),
+                            ExpansionTile(
+                              tilePadding: EdgeInsets.zero,
+                              title: Text(
+                                'Live Speech Trace (${_controller.traceLog.length})',
+                                style: Theme.of(context).textTheme.labelMedium
+                                    ?.copyWith(color: scheme.onSurfaceVariant),
+                              ),
+                              children: [
+                                for (final line in _controller.traceLog)
+                                  Align(
+                                    alignment: Alignment.centerLeft,
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 2,
+                                      ),
+                                      child: Text(
+                                        line,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall
+                                            ?.copyWith(
+                                              fontFamily: 'monospace',
+                                            ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
                             ),
                           ],
                         ],

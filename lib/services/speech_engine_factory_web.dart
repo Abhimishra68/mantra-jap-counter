@@ -71,6 +71,21 @@ double _computeRms(Float32List samples) {
   return sqrt(sumSq / samples.length);
 }
 
+/// Computes normalized zero-crossing rate in `[0.0, 1.0]` so high-frequency
+/// breath inhales / hiss spikes (`zcr > 0.36`) are distinguished from voiced chants.
+double _computeZcr(Float32List samples) {
+  if (samples.length < 2) return 0.0;
+  var crossings = 0;
+  for (var i = 1; i < samples.length; i++) {
+    final prev = samples[i - 1];
+    final curr = samples[i];
+    if ((prev >= 0 && curr < 0) || (prev < 0 && curr >= 0)) {
+      crossings++;
+    }
+  }
+  return crossings / (samples.length - 1);
+}
+
 /// Linearly resamples mono float32 audio from [sourceRate] to 16,000 Hz
 /// signed 16-bit little-endian PCM bytes for Gemini Live API.
 Uint8List _downsampleToPcm16k(Float32List input, double sourceRate) {
@@ -411,11 +426,9 @@ class GeminiLiveWebSpeechEngine implements SpeechEngine {
       }
 
       if (parsed.inputTranscript.isNotEmpty) {
-        if (_turnTranscript.isNotEmpty &&
-            !_turnTranscript.toString().endsWith(' ') &&
-            !parsed.inputTranscript.startsWith(' ')) {
-          _turnTranscript.write(' ');
-        }
+        // Concatenate Gemini Live BPE transcript chunks verbatim so Devanagari
+        // words split across chunks (e.g. "शिवा" + "य ") are never broken by
+        // injected spaces.
         _turnTranscript.write(parsed.inputTranscript);
         final text = _turnTranscript.toString().trim();
         if (text.isNotEmpty) {
@@ -756,9 +769,10 @@ class AcousticPulseWebEngine implements SpeechEngine {
           .callMethod<JSFloat32Array>('getChannelData'.toJS, 0.toJS)
           .toDart;
       final rms = _computeRms(samples);
+      final zcr = _computeZcr(samples);
       onAudioLevel?.call((rms * 4.5).clamp(0.0, 1.0));
 
-      if (_detector.processFrame(rms, sw.elapsedMilliseconds)) {
+      if (_detector.processFrame(rms, sw.elapsedMilliseconds, zcr: zcr)) {
         _pulseSeq++;
         onSegment(
           SpeechSegmentEvent(
